@@ -10,6 +10,7 @@ PRIVATE
     PID.c
     QuaternionEKF.c
     RingBuffer.c
+    Trajectory_occurs.c
     user_lib.c
 PUBLIC
     FILE_SET HEADERS
@@ -21,8 +22,10 @@ PUBLIC
         Function.h
         kalman_filter.h
         PID.h
+        control_units.h
         QuaternionEKF.h
         RingBuffer.h
+        Trajectory_occurs.h
         user_lib.h
         Vofa.h
 )

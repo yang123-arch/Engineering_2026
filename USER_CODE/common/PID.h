@@ -8,10 +8,12 @@
 typedef struct
 {
     uint32_t DWT_Count;
+    float Dt; // s
+    float Derivative_Last; // 增量式 PID 上一拍误差导数
     
     float Kp;
-    float Ki;
-    float Kd;
+    float Ki; // 输出/(误差*s)
+    float Kd; // 输出*s/误差
     float Kf;
     
     float Target;

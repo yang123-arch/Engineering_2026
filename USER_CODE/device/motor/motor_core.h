@@ -35,6 +35,7 @@
 #define __MOTOR_CORE_H__
 
 #include "fdcan.h"
+#include "control_units.h"
 #include "main.h"
 #include <stdint.h>
 
@@ -67,9 +68,20 @@ typedef uint8_t motor_type_id_t;
  *        每个量只有一个名字，调试器里不会出现同一地址的两份变量
  */
 typedef struct {
-  int16_t Encoder;                  // 编码器值
-  int16_t Encoder_Last;             // 上一个编码器值
+  uint16_t Encoder;                 // 编码器原始值，包含凌空 0..65535
+  uint16_t Encoder_Last;            // 上一个编码器值
   int32_t Round;                    // 圈数
+  uint8_t Position_Initialized;   // 首帧不做位置过圈判断
+  float Angle_Rad;                 // 单圈/协议位置[rad]，控制反馈
+  float Angle_Last_Rad;            // 上一次协议位置[rad]
+  float Total_Angle_Rad;           // 连续位置[rad]
+  float Total_Angle_Last_Rad;      // 差分测速历史[rad]
+  float Velocity_RadS;            // 协议速度[rad/s]
+  float Estimated_Velocity_RadS;   // 位置差分低通速度[rad/s]
+  float Camera_Offset_Rad;         // 相机输出轴零偏[rad]
+  float Camera_Angle_Rad;          // 相机输出轴位置[rad]
+  float J5_Control_Angle_Rad;      // J5 正常模式兼容坐标[rad]
+  /* 以下角度/RPM字段仅为调试镜像，控制代码不得以它们为反馈。 */
   float Angle;                      // 绝对角度[°]
   float Angle_Last;                 // 上一个绝对角度[°]
   float Total_Angle;                // 总角度[°]
@@ -86,6 +98,20 @@ typedef struct {
   float Angle_Camera;
   float Total_Angle_4340;
 } motor_data_t;
+
+/* 仅生成观察用镜像；不参与控制反馈和过圈判断。 */
+static inline void motor_update_debug_units(motor_data_t *data) {
+  data->Angle = data->Angle_Rad * RAD_TO_DEG;
+  data->Angle_Last = data->Angle_Last_Rad * RAD_TO_DEG;
+  data->Total_Angle = data->Total_Angle_Rad * RAD_TO_DEG;
+  data->Total_Angle_Last = data->Total_Angle_Last_Rad * RAD_TO_DEG;
+  data->Speed_RPM = data->Velocity_RadS * RAD_S_TO_RPM;
+  data->Total_Angle_Speed_RPM = data->Estimated_Velocity_RadS * RAD_S_TO_RPM;
+  data->Angle_Offset_Camera = data->Camera_Offset_Rad * RAD_TO_DEG;
+  data->Angle_Camera = data->Camera_Angle_Rad * RAD_TO_DEG;
+  data->Total_Angle_4340 = data->J5_Control_Angle_Rad * RAD_TO_DEG;
+}
+
 
 /*===| 二、函数操作表（驱动实现，填 NULL 表示不支持）|===*/
 
@@ -160,6 +186,7 @@ typedef struct motor_device_t {
   struct motor_driver_t *driver; // 匹配到的驱动
   struct motor_device_t *next;   // 设备链表
   uint8_t enabled; // 应用层使能标志：上电为 0，motor_enable/disable 维护
+  uint8_t output_is_torque_nm; // probe 标记：0=原始输出接口，1=N·m
   uint8_t index;                 // 设备注册序号
   int8_t channel; // 驱动 probe 填写的通道/槽位（-1 表示未分配）
 
@@ -172,6 +199,8 @@ typedef struct motor_device_t {
 
   /*--- 控制值：实际下发值（驱动限幅后回写）---*/
   float output; // 上层最后写入的控制值（驱动限幅后回写实际下发值）
+
+  volatile uint32_t feedback_count; // 成功解码的反馈帧数，用于检查采样是否新鲜
 
   motor_data_t data; // 本设备的反馈数据
 } motor_device_t;
@@ -325,5 +354,6 @@ typedef motor_data_t Motor_Data_StructTypeDef;
  * @param K    滤波系数 [0,1]，越大越跟随原始值
  */
 void Get_TotalAngle_Speed(motor_data_t *data, float K);
+
 
 #endif /* __MOTOR_CORE_H__ */

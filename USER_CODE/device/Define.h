@@ -82,9 +82,9 @@
 #define Gimbal_Camera_X_Send_CAN_ID 0x1FE     // Pitch2_CAN发送ID
 #define Gimbal_Camera_X_Feedback_CAN_ID 0x206 // Pitch2_CAN反馈ID
 
-#define Gimbal_J4_CAN hfdcan3           // J4_使用的CAN
-#define Gimbal_J4_Send_CAN_ID 0x04      // J4_CAN发送ID
-#define Gimbal_J4_Feedback_CAN_ID 0x104 // J4_CAN反馈ID
+#define Gimbal_J4_CAN hfdcan3          // J4_使用的CAN
+#define Gimbal_J4_Send_CAN_ID 0x04     // J4_CAN发送ID
+#define Gimbal_J4_Feedback_CAN_ID 0x14 // J4_CAN反馈ID
 
 #define Gimbal_J5_CAN hfdcan3           // J5_使用的CAN
 #define Gimbal_J5_Send_CAN_ID 0x05      // J5_CAN发送ID
@@ -98,9 +98,9 @@
 #define Gimbal_J7_Send_CAN_ID (0x140 + 0x07)     // J7_CAN发送ID
 #define Gimbal_J7_Feedback_CAN_ID (0x140 + 0x07) // J7_CAN反馈ID
 
-#define Gimbal_Clap_CAN hfdcan3           // Clap_使用的CAN
-#define Gimbal_Clap_Send_CAN_ID 0x08      // Clap_CAN发送ID
-#define Gimbal_Clap_Feedback_CAN_ID 0x108 // Clap_CAN反馈ID
+#define Gimbal_Clap_CAN hfdcan3          // Clap_使用的CAN
+#define Gimbal_Clap_Send_CAN_ID 0x08     // Clap_CAN发送ID
+#define Gimbal_Clap_Feedback_CAN_ID 0x18 // Clap_CAN反馈ID
 /*===| 发射电机通信相关定义 |===*/
 #define Shoot_Fric_First_CAN hfdcan3                  // Fric_使用的CAN
 #define Shoot_Fric_First_Send_CAN_ID 0x200            // Fric_CAN发送ID
@@ -140,6 +140,7 @@
 //    #define Chassis_R_Distance                  0.196f //轮子到底盘中心距离
 //    根号(a2+b2)
 #define Chassis_Wheel_Radius 0.053 //轮半径
+#define Chassis_RadS_to_m_s (Chassis_Wheel_Radius / Motor_S3508_Reduction)
 #define Chassis_RPM_to_m_s                                                     \
   (2 * PI * Chassis_Wheel_Radius / 60.0f /                                     \
    Motor_S3508_Reduction)     //底盘RPM转换成m/s的系数
@@ -152,6 +153,7 @@
 #define Chassis_Dash_Speed_Multiple 1.5f //冲刺模式后轮速度倍率
 
 /*===| 云台相关参数定义 |===*/
+#define Gimbal_Median_Yaw_Rad 0.0f
 #define Gimbal_Median_Yaw 0.0f //云台朝前时Yaw电机的编码值
 #define Gimbal_Median_Pitch 0  //云台水平时Pitch电机的角度
 
@@ -163,6 +165,7 @@
 /*===| 发射相关参数定义 |===*/
 #define Fric_Acc 0.1f
 #define Fric_Radius 0.03f
+#define Fric_RadS_to_m_s Fric_Radius
 #define Fric_RPM_to_m_s (2 * PI * Fric_Radius / 60.0f)
 #define Triger_Reduction (Motor_2006_Reduction * 55 / 17)
 

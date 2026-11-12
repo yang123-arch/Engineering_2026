@@ -15,6 +15,8 @@ typedef enum
 } Robo_Controler_EnumTypedef;
 
 /*===| 机器人整体状态数据结构体定义 |===*/
+/* 所有关节/相机/腿的 Target、Last 和 Yaw_Err 均为物理 rad；
+ * 底盘线速度 m/s、角速度 rad/s，外部角度协议在接收入口转换。 */
 typedef struct
 {
     uint8_t Robo_Enable;                    //是否启动机器人
@@ -55,7 +57,7 @@ typedef struct
 	float CustomerData_Last_Angle[7];   //自定义控制器上一次数据
 		
 	
-    float Yaw_Err;                          //云台相对底盘的角度差值[-180 ~ +180]
+    float Yaw_Err;                          //云台相对底盘的角度差值[-π ~ +π rad]
     
     Gimbal_State_EnumTypedef Gimbal_State;  //云台状态
     

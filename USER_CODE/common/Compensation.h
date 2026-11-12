@@ -33,7 +33,7 @@ typedef struct {
   Homogeneous_StructTypeDef
       T_fixed; // 关节零位时，当前连杆相对上一连杆的固定变换
   Vector_StructTypeDef axis; // 关节旋转轴
-  float q_offset;            // 关节角度偏移(角度制)
+  float q_offset;            // 关节角度偏移[rad]
   float q;                   // 关节角度(弧度制)
   float Joint_torque;        // 关节输出力矩
   float Joint_torque_output; // 关节输出力矩实际发送数据

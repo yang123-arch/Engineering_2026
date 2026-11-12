@@ -236,26 +236,26 @@ void Motor_DM_Storage_Data(uint8_t *Data, Motor_Data_StructTypeDef *data,
   int temperature = Data[6];
 
   /*===| 转移数据 |===*/
-  data->Angle =
-      DM_uint_to_float(p_int, -q_limit, q_limit, 16) / 2.0f / PI * 360.0f;
-  data->Speed_RPM =
-      DM_uint_to_float(v_int, -v_limit, v_limit, 12) / 2.0f / PI * 60.0f;
+  data->Angle_Rad = DM_uint_to_float(p_int, -q_limit, q_limit, 16);
+  data->Velocity_RadS = DM_uint_to_float(v_int, -v_limit, v_limit, 12);
 
-  if (t_limit <= 0.0f) { // 型号没给额定力矩：退回名义量程
+  if (t_limit <= 0.0f)
     t_limit = T_MAX;
-  }
   data->Torque = DM_uint_to_float(t_int, -t_limit, t_limit, 12);
   data->Temperature = (int8_t)temperature;
 
-  /*===| 得到总角度值 |===*/
-  if (data->Angle - data->Angle_Last > 180.0f)
-    data->Round--;
-  else if (data->Angle - data->Angle_Last < -180.0f)
-    data->Round++;
-  data->Total_Angle = 360.0f * data->Round + data->Angle;
-
-  /*===| 记录状态 |===*/
-  data->Angle_Last = data->Angle;
+  /* 协议位置回绕跨度为 2*PMAX；4340 的 PMAX=12.5，不能按 2π 解圈。 */
+  if (data->Position_Initialized != 0U) {
+    float delta = data->Angle_Rad - data->Angle_Last_Rad;
+    if (delta > q_limit)
+      data->Round--;
+    else if (delta < -q_limit)
+      data->Round++;
+  }
+  data->Position_Initialized = 1U;
+  data->Total_Angle_Rad = 2.0f * q_limit * data->Round + data->Angle_Rad;
+  data->Angle_Last_Rad = data->Angle_Rad;
+  motor_update_debug_units(data);
   data->Error = ErrCode;
 
   /* 在线标志不在这里置：算不算在线要和"应用想让它使能还是失能"比，
@@ -307,23 +307,25 @@ void Motor_DM1to4_ClearErr(FDCAN_HandleTypeDef *hfdcan, uint16_t CAN_ID) {
  */
 void Motor_DM1to4_Storage_Data(uint8_t *Data, Motor_Data_StructTypeDef *data) {
   /*===| 协议解包 |===*/
-  data->Encoder = (int16_t)(Data[0] << 8 | Data[1]);
-  data->Speed_RPM = (int16_t)(Data[2] << 8 | Data[3]) / 100.0f;
+  data->Encoder = (uint16_t)(Data[0] << 8 | Data[1]);
+  data->Velocity_RadS = (int16_t)(Data[2] << 8 | Data[3]) * (RPM_TO_RAD_S / 100.0f);
   data->Torque = (int16_t)(Data[4] << 8 | Data[5]);
   data->Temperature = (int8_t)(Data[6]);
 
-  data->Angle = (data->Encoder - 4096.0f) * 180.0f / 4096.0f;
+  data->Angle_Rad = (data->Encoder - 4096.0f) * CONTROL_PI / 4096.0f;
 
   /*===| 得到总角度值 |===*/
-  if (data->Encoder - data->Encoder_Last > 4096)
+  if (data->Position_Initialized && data->Encoder - data->Encoder_Last > 4096)
     data->Round--;
-  else if (data->Encoder - data->Encoder_Last < -4096)
+  else if (data->Position_Initialized && data->Encoder - data->Encoder_Last < -4096)
     data->Round++;
-  data->Total_Angle = 360.0f * (data->Round + data->Encoder / 8192.0f);
+  data->Total_Angle_Rad = CONTROL_TWO_PI * (data->Round + data->Encoder / 8192.0f);
 
   /*===| 记录状态 |===*/
   data->Encoder_Last = data->Encoder;
-  data->Angle_Last = data->Angle;
+  data->Angle_Last_Rad = data->Angle_Rad;
+  data->Position_Initialized = 1U;
+  motor_update_debug_units(data);
 
   data->If_Online = 1;
 }
@@ -642,6 +644,7 @@ static int Motor_DM_Probe(motor_device_t *dev) {
     return -1;
   }
 
+  dev->output_is_torque_nm = dev->type_id != MOTOR_TYPE_DM_DJI;
   dev->ctx = (motor_ctx_t *)ctx;
   dev->channel = 0;
 

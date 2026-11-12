@@ -37,10 +37,10 @@ typedef struct {
   float Vy_Set; //底盘实际设定前后速度 m/s
   float Wz_Set; //底盘目标设定旋转角速度   rad/s
 
-  float Leg_Angle_Target;
+  float Leg_Angle_Target; // rad
 
-  float Camera_Y_Target;
-  float Camera_X_Target;
+  float Camera_Y_Target; // rad
+  float Camera_X_Target; // rad
 
   /*===| 里程计 |===*/
   float Odometer_Chassis_Vx;
@@ -62,13 +62,13 @@ typedef struct {
   float Yaw_ErrAngle;
 
   /*===| 各个轮解算后的速度 |===*/
-  float MotorID_SpeedSet[4];
+  float MotorID_SpeedSet[4]; // 轮缘线速度 m/s
 
   /*===| 各个电机：设备 + PID（joint_calc.h） |===*/
   joint_t Wheel[4]; // 麦轮，单速度环
   joint_t Leg[2];   // 腿（8009P），串级
-  joint_t Camera_Y; // 串级，角度反馈用 Angle_Camera
-  joint_t Camera_X; // 串级，角度反馈用 Angle_Camera
+  joint_t Camera_Y; // 串级，角度反馈用 Camera_Angle_Rad
+  joint_t Camera_X; // 串级，角度反馈用 Camera_Angle_Rad
 
   /*===| PID结构体 |===*/
   PID_Struct_TypeDef Gimbal_Vx_PID;

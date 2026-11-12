@@ -108,26 +108,28 @@ void Motor_DJI_SendCurrent(FDCAN_HandleTypeDef *hfdcan, uint16_t CAN_ID,
 void Motor_DJI_Storage_Data(uint8_t *Data,
                             Motor_Data_StructTypeDef *Motor_Data_Struct) {
   /*===| 协议解包 |===*/
-  Motor_Data_Struct->Encoder = (int16_t)(Data[0] << 8 | Data[1]);
-  Motor_Data_Struct->Speed_RPM = (int16_t)(Data[2] << 8 | Data[3]);
+  Motor_Data_Struct->Encoder = (uint16_t)(Data[0] << 8 | Data[1]);
+  Motor_Data_Struct->Velocity_RadS = (int16_t)(Data[2] << 8 | Data[3]) * RPM_TO_RAD_S;
   Motor_Data_Struct->Torque = (int16_t)(Data[4] << 8 | Data[5]);
   Motor_Data_Struct->Temperature = (int8_t)(Data[6]);
 
-  Motor_Data_Struct->Angle =
-      (Motor_Data_Struct->Encoder - 4096.0f) * 180.0f / 4096.0f;
+  Motor_Data_Struct->Angle_Rad =
+      (Motor_Data_Struct->Encoder - 4096.0f) * CONTROL_PI / 4096.0f;
 
   /*===| 得到总角度值 |===*/
-  if (Motor_Data_Struct->Encoder - Motor_Data_Struct->Encoder_Last > 4096)
+  if (Motor_Data_Struct->Position_Initialized && Motor_Data_Struct->Encoder - Motor_Data_Struct->Encoder_Last > 4096)
     Motor_Data_Struct->Round--;
-  else if (Motor_Data_Struct->Encoder - Motor_Data_Struct->Encoder_Last < -4096)
+  else if (Motor_Data_Struct->Position_Initialized && Motor_Data_Struct->Encoder - Motor_Data_Struct->Encoder_Last < -4096)
     Motor_Data_Struct->Round++;
-  Motor_Data_Struct->Total_Angle =
-      360.0f *
+  Motor_Data_Struct->Total_Angle_Rad =
+      CONTROL_TWO_PI *
       (Motor_Data_Struct->Round + Motor_Data_Struct->Encoder / 8192.0f);
 
   /*===| 记录编码器值 |===*/
   Motor_Data_Struct->Encoder_Last = Motor_Data_Struct->Encoder;
-  Motor_Data_Struct->Angle_Last = Motor_Data_Struct->Angle;
+  Motor_Data_Struct->Angle_Last_Rad = Motor_Data_Struct->Angle_Rad;
+  Motor_Data_Struct->Position_Initialized = 1U;
+  motor_update_debug_units(Motor_Data_Struct);
 
   Motor_Data_Struct->If_Online = 1;
 }
@@ -360,6 +362,7 @@ static int Motor_DJI_Probe(motor_device_t *dev) {
   }
 
   dev->channel = (int8_t)channel;
+  dev->output_is_torque_nm = dev->type_id != MOTOR_TYPE_DJI_LEGACY;
   dev->ctx = (motor_ctx_t *)ctx;
 
   return 0;

@@ -6,6 +6,7 @@
 
 #include "PID.h"
 #include "DWT.h"
+#include <math.h>
 
 /**
  * @brief PID前馈位置式计算
@@ -21,10 +22,15 @@ void PID_Position_Calculate(PID_Struct_TypeDef *PID_Struct, float Target, float 
 	/*===| 计算误差 |===*/
 	PID_Struct->Error = PID_Struct->Target - PID_Struct->Feedback;
     
+    float dt = DWT_GetDeltaT(&PID_Struct->DWT_Count);
+    PID_Struct->Dt = (isfinite(dt) && dt > 0.0f) ? dt : 0.0f;
+    /* 积分和微分均以秒为时间基准。 */
     /*===| 计算各部分输出 |===*/
     PID_Struct->K_Output =  PID_Struct->Kp * PID_Struct->Error;
-    PID_Struct->I_Output += PID_Struct->Ki * PID_Struct->Error * DWT_GetDeltaT(&PID_Struct->DWT_Count) * 1000.0f;   //Ki->每1的误差每1msI累积量
-    PID_Struct->D_Output =  PID_Struct->Kd * (PID_Struct->Error - PID_Struct->Error_Last);
+    PID_Struct->I_Output += PID_Struct->Ki * PID_Struct->Error * PID_Struct->Dt;
+    PID_Struct->D_Output = PID_Struct->Dt > 0.0f
+        ? PID_Struct->Kd * (PID_Struct->Error - PID_Struct->Error_Last) / PID_Struct->Dt
+        : 0.0f;
     PID_Struct->F_Output =  PID_Struct->Kf * PID_Struct->Target;
     
 	/*===| 积分输出限幅 |===*/
@@ -57,9 +63,13 @@ void PID_Incress_Calculate(PID_Struct_TypeDef *PID_Struct, float Target, float F
 	PID_Struct->Error = Target - Feedback;
     
     /*===| 计算各部分输出 |===*/
+    float dt = DWT_GetDeltaT(&PID_Struct->DWT_Count);
+    PID_Struct->Dt = (isfinite(dt) && dt > 0.0f) ? dt : 0.0f;
+    float derivative = PID_Struct->Dt > 0.0f ? (PID_Struct->Error - PID_Struct->Error_Last) / PID_Struct->Dt : 0.0f;
     PID_Struct->Output += PID_Struct->Kp * (PID_Struct->Error - PID_Struct->Error_Last)
-                        + PID_Struct->Ki * PID_Struct->Error
-                        + PID_Struct->Kd * (PID_Struct->Error - 2 * PID_Struct->Error_Last + PID_Struct->Error_Last_Last);
+                        + PID_Struct->Ki * PID_Struct->Error * PID_Struct->Dt
+                        + PID_Struct->Kd * (derivative - PID_Struct->Derivative_Last);
+    PID_Struct->Derivative_Last = derivative;
     
     /*===| 输出限幅 |===*/
 	if(PID_Struct->Output >  PID_Struct->Output_Max)	PID_Struct->Output =  PID_Struct->Output_Max;

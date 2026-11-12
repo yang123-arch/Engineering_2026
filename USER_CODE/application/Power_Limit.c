@@ -58,7 +58,7 @@ void Power_Limit(Chassis_StructTypeDef *Chassis_Struct,Motor_Data_StructTypeDef 
 float Power_Predict_Calculate(Motor_Data_StructTypeDef *Motor_Data,float Output)
 {
         float Power_Per;
-        Power_Per = (Output * Current2Torque) * Motor_Data->Speed_RPM / 9.55f + K1 * Output * Output + K2 * Motor_Data->Speed_RPM * Motor_Data->Speed_RPM + Static_Power;
+        Power_Per = (Output * Current2Torque) * Motor_Data->Velocity_RadS + K1 * Output * Output + (K2 * RAD_S_TO_RPM * RAD_S_TO_RPM) * Motor_Data->Velocity_RadS * Motor_Data->Velocity_RadS + Static_Power;
         
         return Power_Per;
 }
@@ -99,8 +99,8 @@ float Power_Proportional_scaling(float *Power_Pre,float P_max)
 //void Torque_Inverse_Solution(float * Torque_Current,float P_max_Single,Motor_Data_StructTypeDef *Motor_Data)
 //{
 //        a = K1;
-//        b = Torque2Current * Motor_Data->Speed_RPM / 9.55f;
-//        c = K2 * (Motor_Data->Speed_RPM) * (Motor_Data->Speed_RPM) + Static_Power - P_max_Single;
+//        b = Torque2Current * Motor_Data->Velocity_RadS;
+//        c = (K2 * RAD_S_TO_RPM * RAD_S_TO_RPM) * Motor_Data->Velocity_RadS * Motor_Data->Velocity_RadS + Static_Power - P_max_Single;
 //        
 //        Inverse_Torque[0] = (-b + sqrt(b * b - 4.0f * a *c)) / (2.0f * a);
 //        Inverse_Torque[1] = (-b - sqrt(b * b - 4.0f * a *c)) / (2.0f * a);
@@ -123,8 +123,8 @@ float Power_Proportional_scaling(float *Power_Pre,float P_max)
 void Torque_Inverse_Solution(float * Torque_Current,float P_max_Single,Motor_Data_StructTypeDef *Motor_Data)
 {
         a = K1;
-        b = Current2Torque * Motor_Data->Speed_RPM / 9.55f;
-        c = K2 * (Motor_Data->Speed_RPM) * (Motor_Data->Speed_RPM) + Static_Power - P_max_Single;
+        b = Current2Torque * Motor_Data->Velocity_RadS;
+        c = (K2 * RAD_S_TO_RPM * RAD_S_TO_RPM) * Motor_Data->Velocity_RadS * Motor_Data->Velocity_RadS + Static_Power - P_max_Single;
         
         double discriminant = b * b - 4.0 * a * c;
         if (discriminant < 0.0)

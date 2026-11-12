@@ -5,20 +5,36 @@
 #include "joint_calc.h"
 #include "main.h"
 #include "motor_core.h"
+#include "motor_init.h"
 
-/*===| J5（4340）沿用旧读数 |===
+/*===| J5 历史标定比例（与单位转换分离）|===
  *      旧驱动按 ±π 解码，读数是现在（按 ±12.5 rad 解码）的 π/12.5 倍。
- *      角度环（Total_Angle_4340 = 旧读数 × 4）、上电目标、重力补偿都用旧读数，
- *      保证输出和换型号前一致 |===*/
+ *      控制现在使用物理 rad；旧目标和位置环增益用 CONTROL_RATIO 转换。
+ *      重力模型的历史标定比例暂保留，后续用实测模型替换 |===*/
 #define GIMBAL_J5_LEGACY_ANGLE(angle)                                          \
   ((angle) / MOTOR_DM_DJI_K_Q(MOTOR_DM_4340_Q_LIMIT))
 
-/*===| J6 关节测试开关（srv/chirp_pid_test.h）|===
- *      1 = J6 交给 Motor_Test（默认做匀速往返，Motor_Test.Test 可改成扫频），
- *          其余关节照常由云台任务控制、撑住姿态；遥控拨 S 档开始测试
- *      0 = 正常运行 |===*/
+#define GIMBAL_J5_CONTROL_RATIO (4.0f / MOTOR_DM_DJI_K_Q(MOTOR_DM_4340_Q_LIMIT))
+
+/*===| 单关节测试开关（srv/chirp_pid_test.h）|===
+ *      1 = 当前按 Gimbal.c 的 Motor_Test 配置测试（现为 Pitch2）；
+ *          Pitch1 缓慢到 -120°，其余非被测关节保持使能时的位置。
+ *          N 档准备，姿态稳定后 S 档开始，C 档失能。
+ *          目标和实际限位、模式及轨迹参数在 Gimbal.c 配置。
+ *      0 = 正常运行（所有关节用物理 rad 反馈）|===*/
 #ifndef GIMBAL_MOTOR_TEST
 #define GIMBAL_MOTOR_TEST 1
+#endif
+#if GIMBAL_MOTOR_TEST
+#include "chirp_pid_test.h"
+
+/* 单关节测试的对外视图：准备/保持算法在 srv 的夹具里（Motor_Test_Rig_Step），
+   Gimbal.c 只填槽位表。调试器里看 Gimbal_Test_Rig 的 Slot[]、Block_Mask 等。 */
+extern volatile uint8_t Gimbal_Test_Ready;
+extern volatile uint8_t Gimbal_Test_Aborted;
+/* bit i = 槽位 i 阻塞（槽位下标，不是设备下标） */
+extern volatile uint32_t Gimbal_Test_Block_Mask;
+extern Motor_Test_Rig_TypeDef Gimbal_Test_Rig;
 #endif
 
 /*===| 云台状态参数枚举 |===*/
@@ -33,7 +49,7 @@ typedef struct {
   Gimbal_State_EnumTypedef Gimbal_State; //云台状态
   uint8_t If_Setting_Zero;
 
-  /*===| Yaw单位为度 |===*/
+  /*===| Yaw单位为rad |===*/
   float Yaw_Target;   //目标Yaw值
   float Yaw_Feedback; //当前Yaw值
 
@@ -41,7 +57,7 @@ typedef struct {
   float Yaw_Err;           //云台和底盘的偏移角
   float Vision_Yaw_Err;
 
-  /*===| pitch单位为度 |===*/
+  /*===| pitch单位为rad |===*/
   float Pitch1_Target;   //目标Pitch值
   float Pitch1_Feedback; //当前Pitch值
 
@@ -57,7 +73,7 @@ typedef struct {
   joint_t Pitch1;
   joint_t Pitch2;
   joint_t J4;
-  joint_t J5; // 角度反馈用 Total_Angle_4340
+  joint_t J5; // 物理角度反馈 rad
   joint_t J6;
   joint_t J7;
   joint_t Clap;
@@ -67,6 +83,10 @@ typedef struct {
   Motor_Data_StructTypeDef *Fric2;
   Motor_Data_StructTypeDef *Trigger;
 } Gimbal_Control_StructTypeDef;
+
+/* 在线重力补偿开关。当前默认关闭，重力计算结果仍保留在
+   Gimbal_gravity_Struct 中供离线/在线观察。 */
+extern volatile uint8_t Gimbal_Gravity_Feedforward_Enabled;
 
 /*===| 云台控制数据结构体 |===*/
 extern Gimbal_Control_StructTypeDef Gimbal_Control_Struct;

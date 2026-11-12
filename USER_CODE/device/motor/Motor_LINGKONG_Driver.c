@@ -41,21 +41,24 @@ void Motor_LK_Storage_Data(uint8_t *Data, Motor_Data_StructTypeDef *data) {
   /*===| 协议解包 |===*/
   data->Temperature = (int8_t)Data[1];
   data->Torque = (int16_t)(Data[3] << 8 | Data[2]);
-  data->Speed_RPM = (int16_t)(Data[5] << 8 | Data[4]) / 60.0f; // °/s -> RPM
-  data->Encoder = (int16_t)(Data[7] << 8 | Data[6]);           // 0~65535
+  /* 保留既有型号速度比例：原始值/60 RPM，转换为 rad/s。 */
+  data->Velocity_RadS = (int16_t)(Data[5] << 8 | Data[4]) * (RPM_TO_RAD_S / 60.0f);
+  data->Encoder = (uint16_t)(Data[7] << 8 | Data[6]);           // 0~65535
 
-  data->Angle = (data->Encoder) * 360.0f / 65536.0f;
+  data->Angle_Rad = data->Encoder * CONTROL_TWO_PI / 65536.0f;
 
   /*===| 得到总角度值 |===*/
-  if (data->Encoder - data->Encoder_Last > 32768)
+  if (data->Position_Initialized && data->Encoder - data->Encoder_Last > 32768)
     data->Round--;
-  else if (data->Encoder - data->Encoder_Last < -32768)
+  else if (data->Position_Initialized && data->Encoder - data->Encoder_Last < -32768)
     data->Round++;
-  data->Total_Angle = 360.0f * (data->Round + data->Encoder / 65536.0f);
+  data->Total_Angle_Rad = CONTROL_TWO_PI * (data->Round + data->Encoder / 65536.0f);
 
   /*===| 记录状态 |===*/
   data->Encoder_Last = data->Encoder;
-  data->Angle_Last = data->Angle;
+  data->Angle_Last_Rad = data->Angle_Rad;
+  data->Position_Initialized = 1U;
+  motor_update_debug_units(data);
 
   data->If_Online = 1;
 }
@@ -311,6 +314,7 @@ static int Motor_LK_Probe(motor_device_t *dev) {
   ctx->rx_count = 0U;
   ctx->recover = (lk_recover_t){0};
 
+  dev->output_is_torque_nm = dev->type_id == MOTOR_TYPE_LK_MG4010E;
   dev->ctx = (motor_ctx_t *)ctx;
   dev->channel = 0;
 

@@ -35,8 +35,7 @@
 #define MOTOR_DM_8006_Q_LIMIT 3.141593f
 #define MOTOR_DM_8006_V_LIMIT 30.0f
 #define MOTOR_DM_8006_T_LIMIT 20.0f
-/* 4340（gimbal_j5 读出）。反馈角度范围 ±716°，Motor_DM_Storage_Data 的过圈
-   判断按 360° 一圈写的，反馈不越过 ±12.5 rad 时 Total_Angle 才对 */
+/* 4340（gimbal_j5 读出）。协议反馈范围 ±12.5 rad，按 2*PMAX 解圈。 */
 #define MOTOR_DM_4340_Q_LIMIT 12.5f
 #define MOTOR_DM_4340_V_LIMIT 10.0f
 #define MOTOR_DM_4340_T_LIMIT 28.0f

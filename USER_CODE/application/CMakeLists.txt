@@ -8,8 +8,8 @@ PRIVATE
     RoboControl.c
     Key_LED.c
     INS.c
-    Gimbal.c
     Chassis.c
+    Gimbal.c
     Communicate.c
     Aim.c
     Shoot.c

@@ -118,6 +118,9 @@ add_executable(${CMAKE_PROJECT_NAME})
 add_subdirectory(cmake/stm32cubemx)
 # Add CMSIS-DSP sources
 add_subdirectory(Drivers/CMSIS-DSP)
+# Cortex-M4 的 arm_vexp_f32 等函数依赖 libm；声明依赖以保证 -lm
+# 位于 CMSISDSP 之后，包括分层静态库依赖引起的重复链接。
+target_link_libraries(CMSISDSP PUBLIC m)
 
 # 用户代码层（hal / common / device / srv / application / INT）
 # 必须在此加入，否则这些库既不参与编译，其头文件也不会进入

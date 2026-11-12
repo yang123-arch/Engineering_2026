@@ -57,7 +57,7 @@ void INS_Init(void)
 
     IMU_QuaternionEKF_Init(10, 0.001, 10000000, 1, 0);
     // imu heat init
-    PID_Init(&TempCtrl_PID_Struct, 5000, 100, 0, 0, 8000, IMU_Heat_TIM_ARR);
+    PID_Init(&TempCtrl_PID_Struct, 5000, 100000, 0, 0, 8000, IMU_Heat_TIM_ARR);
     HAL_TIM_Base_Start(IMU_Heat_TIM);
     HAL_TIM_PWM_Start(IMU_Heat_TIM, IMU_Heat_TIM_CHANNAL);
 

@@ -43,12 +43,12 @@ Chassis_StructTypeDef Chassis = {
         },
     .Camera_Y = {.dev = &g_motor_devices[MOTOR_IDX_CAMERA_Y],
                  .mode = JOINT_MODE_CASCADE,
-                 .position_fb =
-                     &g_motor_devices[MOTOR_IDX_CAMERA_Y].data.Angle_Camera},
+                 .position_fb = &g_motor_devices[MOTOR_IDX_CAMERA_Y]
+                                     .data.Camera_Angle_Rad},
     .Camera_X = {.dev = &g_motor_devices[MOTOR_IDX_CAMERA_X],
                  .mode = JOINT_MODE_CASCADE,
-                 .position_fb =
-                     &g_motor_devices[MOTOR_IDX_CAMERA_X].data.Angle_Camera},
+                 .position_fb = &g_motor_devices[MOTOR_IDX_CAMERA_X]
+                                     .data.Camera_Angle_Rad},
 };
 
 /* 腿电机旧 PID 参数换算系数：整定时寄存器 TMAX = 54（Motor_DMAIAO_Type.h 的
@@ -82,45 +82,51 @@ void Chassis_Task(void *argument) {
   /*===| 底盘PID参数初始化 |===*/
   //轮电机
   for (uint8_t i = 0; i < 4; i++) {
-    joint_init_speed(&Chassis.Wheel[i], 5, 1, 0, 0, 1000, 16000);
+    joint_init_speed(&Chassis.Wheel[i], (5) * RAD_S_TO_RPM,
+                     (1) * (1000.0f * RAD_S_TO_RPM), 0, 0, 1000, 16000);
   }
   //腿电机（8009P）：速度环输出从 ±16384 原始值改成 N·m，旧参数 × LEG_KT
   for (uint8_t i = 0; i < 2; i++) {
-    joint_init_position(&Chassis.Leg[i], 2, 0, 0, 0, 0, 200);
-    joint_init_speed(&Chassis.Leg[i], 50 * LEG_KT, 0, 0, 150 * LEG_KT,
-                     8000 * LEG_KT, 16000 * LEG_KT);
+    joint_init_position(&Chassis.Leg[i], (2) * 6.0f, 0, 0, 0, 0,
+                        (200) * RPM_TO_RAD_S);
+    joint_init_speed(&Chassis.Leg[i], (50 * LEG_KT) * RAD_S_TO_RPM, 0, 0,
+                     (150 * LEG_KT) * RAD_S_TO_RPM, 8000 * LEG_KT,
+                     16000 * LEG_KT);
   }
 
-  joint_init_position(&Chassis.Camera_Y, 6, 0, 500, 0, 0, 400);
-  joint_init_speed(&Chassis.Camera_Y, 12, 0, 0, 0, 500, 3000);
+  joint_init_position(&Chassis.Camera_Y, (6) * 6.0f, 0, (500) * (6.0f * 0.004f),
+                      0, 0, (400) * RPM_TO_RAD_S);
+  joint_init_speed(&Chassis.Camera_Y, (12) * RAD_S_TO_RPM, 0, 0, 0, 500, 3000);
 
-  joint_init_position(&Chassis.Camera_X, 7, 0, 0, 0, 0, 40);
-  joint_init_speed(&Chassis.Camera_X, 60, 0.1f, 0, 0, 500, 16000);
+  joint_init_position(&Chassis.Camera_X, (7) * 6.0f, 0, 0, 0, 0,
+                      (40) * RPM_TO_RAD_S);
+  joint_init_speed(&Chassis.Camera_X, (60) * RAD_S_TO_RPM,
+                   (0.1f) * (1000.0f * RAD_S_TO_RPM), 0, 0, 500, 16000);
 
   //缓冲区能量
   PID_Init(&Chassis.Energy_Buffer_PID, 5, 0, 0, 0, 0, 225);
 
-  cam_x->Angle_Offset_Camera = cam_x->Total_Angle / 1.0f;
-  cam_y->Angle_Offset_Camera = cam_y->Total_Angle / 36.0f;
+  cam_x->Camera_Offset_Rad = cam_x->Total_Angle_Rad / 1.0f;
+  cam_y->Camera_Offset_Rad = cam_y->Total_Angle_Rad / 36.0f;
 
   TickType_t xLastWakeTime = xTaskGetTickCount();
-  const TickType_t xFrequency = pdMS_TO_TICKS(2); /* 500Hz 定点周期 */
+  const TickType_t xFrequency = pdMS_TO_TICKS(4); /* 250Hz，每轮更新全部电机 */
 
   for (;;) {
     uint32_t task_t0 = DWT->CYCCNT;
 
     /*===| 得到Yaw偏移弧度，用于相对云台全向移动 |===*/
-    Chassis.Yaw_ErrAngle = -RoboControl_Struct.Yaw_Err * PI / 180.0f;
+    Chassis.Yaw_ErrAngle = -RoboControl_Struct.Yaw_Err;
 
     Chassis.Leg_Angle_Target = RoboControl_Struct.Robo_Target_Leg_Angle;
 
     Chassis.Camera_X_Target = RoboControl_Struct.Robo_Target_Camera_X;
     Chassis.Camera_Y_Target = RoboControl_Struct.Robo_Target_Camera_Y;
 
-    cam_x->Angle_Camera =
-        cam_x->Total_Angle / 1.0f - cam_x->Angle_Offset_Camera;
-    cam_y->Angle_Camera =
-        cam_y->Total_Angle / 36.0f - cam_y->Angle_Offset_Camera;
+    cam_x->Camera_Angle_Rad =
+        cam_x->Total_Angle_Rad / 1.0f - cam_x->Camera_Offset_Rad;
+    cam_y->Camera_Angle_Rad =
+        cam_y->Total_Angle_Rad / 36.0f - cam_y->Camera_Offset_Rad;
 
     /*===| 冲刺模式关闭横向运动，前进速度增加 |===*/
     if (RoboControl_Struct.Chassis_State == Chassis_DASH) {
@@ -146,20 +152,22 @@ void Chassis_Task(void *argument) {
     /*===| 里程计积分 |===*/
     float Dt = DWT_GetDeltaT(&Chassis.Odometer_DWT_Count);
 
-    Chassis.Odometer_Chassis_Vx = (Chassis_RPM_to_m_s * 0.25f) *
-                                  (-wheel[0]->Speed_RPM - wheel[1]->Speed_RPM +
-                                   wheel[2]->Speed_RPM + wheel[3]->Speed_RPM);
-    Chassis.Odometer_Chassis_Vy = (Chassis_RPM_to_m_s * 0.25f) *
-                                  (-wheel[0]->Speed_RPM + wheel[1]->Speed_RPM -
-                                   wheel[2]->Speed_RPM + wheel[3]->Speed_RPM);
-    Chassis.Odometer_Chassis_Wz = (Chassis_RPM_to_m_s * 0.25f) *
-                                  (-wheel[0]->Speed_RPM - wheel[1]->Speed_RPM -
-                                   wheel[2]->Speed_RPM - wheel[3]->Speed_RPM) /
-                                  Chassis_R_Distance;
+    Chassis.Odometer_Chassis_Vx =
+        (Chassis_RadS_to_m_s * 0.25f) *
+        (-wheel[0]->Velocity_RadS - wheel[1]->Velocity_RadS +
+         wheel[2]->Velocity_RadS + wheel[3]->Velocity_RadS);
+    Chassis.Odometer_Chassis_Vy =
+        (Chassis_RadS_to_m_s * 0.25f) *
+        (-wheel[0]->Velocity_RadS + wheel[1]->Velocity_RadS -
+         wheel[2]->Velocity_RadS + wheel[3]->Velocity_RadS);
+    Chassis.Odometer_Chassis_Wz =
+        (Chassis_RadS_to_m_s * 0.25f) *
+        (-wheel[0]->Velocity_RadS - wheel[1]->Velocity_RadS -
+         wheel[2]->Velocity_RadS - wheel[3]->Velocity_RadS) /
+        Chassis_R_Distance;
     Chassis.Odometer_Chassis_X += Chassis.Odometer_Chassis_Vx * Dt;
     Chassis.Odometer_Chassis_Y += Chassis.Odometer_Chassis_Vy * Dt;
-    Chassis.Odometer_Chassis_Angle +=
-        Chassis.Odometer_Chassis_Wz * Dt * (180.0f / PI);
+    Chassis.Odometer_Chassis_Angle += Chassis.Odometer_Chassis_Wz * Dt;
 
     Chassis.Odometer_Gimbal_Vy =
         Chassis.Odometer_Chassis_Vx * cosf(Chassis.Yaw_ErrAngle) +
@@ -170,8 +178,7 @@ void Chassis_Task(void *argument) {
     Chassis.Odometer_Gimbal_Wz = Chassis.Odometer_Chassis_Wz;
     Chassis.Odometer_Gimbal_X += Chassis.Odometer_Gimbal_Vx * Dt;
     Chassis.Odometer_Gimbal_Y += Chassis.Odometer_Gimbal_Vy * Dt;
-    Chassis.Odometer_Gimbal_Angle +=
-        Chassis.Odometer_Gimbal_Wz * Dt * (180.0f / PI);
+    Chassis.Odometer_Gimbal_Angle += Chassis.Odometer_Gimbal_Wz * Dt;
 
     /*===| 缓启动 |===*/
     if (Chassis.Vx_Target > Chassis.Vx_Set &&
@@ -224,31 +231,16 @@ void Chassis_Task(void *argument) {
     /*===| PID计算得到每个电机的输出（设备失能时 joint_calc 自己清积分）|===*/
     for (uint8_t i = 0; i < 4; i++)
       joint_calc(&Chassis.Wheel[i],
-                 Chassis.MotorID_SpeedSet[i] / Chassis_RPM_to_m_s);
+                 Chassis.MotorID_SpeedSet[i] / Chassis_RadS_to_m_s);
 
-    joint_calc(&Chassis.Leg[0], Chassis.Leg_Angle_Target);
-    joint_calc(&Chassis.Leg[1], -Chassis.Leg_Angle_Target);
-    /* 腿未开启时下面发 0，dev->enabled 看不到这个开关，这里单独清积分 */
-    if (!RoboControl_Struct.If_Enable_Leg) {
-      joint_reset(&Chassis.Leg[0]);
-      joint_reset(&Chassis.Leg[1]);
-    }
+    joint_calc_enabled(&Chassis.Leg[0], Chassis.Leg_Angle_Target,
+                       RoboControl_Struct.If_Enable_Leg);
+    joint_calc_enabled(&Chassis.Leg[1], -Chassis.Leg_Angle_Target,
+                       RoboControl_Struct.If_Enable_Leg);
 
     joint_calc(&Chassis.Camera_Y, Chassis.Camera_Y_Target);
     joint_calc(&Chassis.Camera_X, Chassis.Camera_X_Target);
 
-    //        //底盘目标在最低时关闭输出
-    //        if(Chassis.Leg_Angle_Target < 5)
-    //        {
-    //            Chassis.Leg_Angle_PID[0].Output = 0;
-    //            Chassis.Leg_Angle_PID[0].I_Output = 0;
-    //            Chassis.Leg_Angle_PID[1].Output = 0;
-    //            Chassis.Leg_Angle_PID[1].I_Output = 0;
-    //            Chassis.Leg_Speed_PID[0].Output = 0;
-    //            Chassis.Leg_Speed_PID[0].I_Output = 0;
-    //            Chassis.Leg_Speed_PID[1].Output = 0;
-    //            Chassis.Leg_Speed_PID[1].I_Output = 0;
-    //        }
     /*===| 冲刺模式减少前轮输出 |===*/
     if (RoboControl_Struct.Chassis_State == Chassis_DASH) {
       Chassis.Wheel[0].output *= 0.3f;
@@ -278,60 +270,32 @@ void Chassis_Task(void *argument) {
     Power_Limit(&Chassis, Chassis.Chassis3, Chassis.Power_MAX);
     Power_Limit(&Chassis, Chassis.Chassis4, Chassis.Power_MAX); */
 
-    /*===| 发送电流参数 |===*/
-    static uint8_t Tick = 0;
-    Tick = !Tick;
-
+    /*===| 每 4ms 发送全部电机的控制值 |===*/
     if (RoboControl_Struct.IF_Seting_Zero) {
 
       motor_set_zero(Chassis.Leg[0].dev);
       motor_set_zero(Chassis.Leg[1].dev);
 
-      cam_x->Angle_Offset_Camera += cam_x->Angle_Camera;
-      cam_y->Angle_Offset_Camera += cam_y->Angle_Camera;
+      cam_x->Camera_Offset_Rad += cam_x->Camera_Angle_Rad;
+      cam_y->Camera_Offset_Rad += cam_y->Camera_Angle_Rad;
 
       osDelay(100);
       RoboControl_Struct.IF_Seting_Zero = 0;
     } else {
+      /* 云台调试期间，轮电机和腿电机保持当前固定 0 输出的设置 */
+      for (uint8_t i = 0; i < 4; i++)
+        motor_set_value(Chassis.Wheel[i].dev, 0);
+      motor_set_value(Chassis.Leg[0].dev, 0.0f);
+      motor_set_value(Chassis.Leg[1].dev, 0.0f);
+
       if (RoboControl_Struct.Robo_Enable) {
-        if (Tick) {
-          /* 设备表用 DJI_LEGACY 兼容型号：set_value 直接收电调原始值
-             （±16384 满量程），与旧版 set_channel_currents 行为一致 */
-          for (uint8_t i = 0; i < 4; i++)
-            motor_set_value(Chassis.Wheel[i].dev, Chassis.Wheel[i].output);
-
-          Motor_DJI_SendCurrent(&Camera_Y_CAN, Gimbal_Camera_Y_Send_CAN_ID,
-                                Chassis.Camera_Y.output, 0, 0, 0);
-          motor_set_value(Chassis.Camera_X.dev, Chassis.Camera_X.output);
-
-        } else {
-          if (RoboControl_Struct.If_Enable_Leg) {
-            motor_set_value(Chassis.Leg[0].dev, Chassis.Leg[0].output);
-            motor_set_value(Chassis.Leg[1].dev, Chassis.Leg[1].output);
-
-          } else {
-            motor_set_value(&g_motor_devices[MOTOR_IDX_CHASSIS_LEG1], 0);
-            motor_set_value(&g_motor_devices[MOTOR_IDX_CHASSIS_LEG2], 0);
-          }
-        }
+        Motor_DJI_SendCurrent(&Camera_Y_CAN, Gimbal_Camera_Y_Send_CAN_ID,
+                              Chassis.Camera_Y.output, 0, 0, 0);
+        motor_set_value(Chassis.Camera_X.dev, Chassis.Camera_X.output);
       } else {
-        if (Tick) {
-          Chassis.Gimbal_Vx_PID.I_Output = 0;
-          Chassis.Gimbal_Vy_PID.I_Output = 0;
-          Chassis.Gimbal_Wz_PID.I_Output = 0;
-
-          motor_set_value(&g_motor_devices[MOTOR_IDX_CHASSIS_1], 0);
-          motor_set_value(&g_motor_devices[MOTOR_IDX_CHASSIS_2], 0);
-          motor_set_value(&g_motor_devices[MOTOR_IDX_CHASSIS_3], 0);
-          motor_set_value(&g_motor_devices[MOTOR_IDX_CHASSIS_4], 0);
-          Motor_DJI_SendCurrent(&Camera_Y_CAN, Gimbal_Camera_Y_Send_CAN_ID, 0,
-                                0, 0, 0);
-          motor_set_value(&g_motor_devices[MOTOR_IDX_CAMERA_X], 0);
-
-        } else {
-          motor_set_value(&g_motor_devices[MOTOR_IDX_CHASSIS_LEG1], 0);
-          motor_set_value(&g_motor_devices[MOTOR_IDX_CHASSIS_LEG2], 0);
-        }
+        Motor_DJI_SendCurrent(&Camera_Y_CAN, Gimbal_Camera_Y_Send_CAN_ID, 0, 0,
+                              0, 0);
+        motor_set_value(Chassis.Camera_X.dev, 0);
       }
     }
 
@@ -363,7 +327,7 @@ void Chassis_Task(void *argument) {
 //#endif /* !MOTOR_DM_READ_MODE */
 #else /* LEG_CHIRP_TEST */
 /*===| 腿 1 扫频测试（LEG_CHIRP_TEST）|===
- * 500 Hz，只控制腿 1，其余电机保持失能。
+ * 250 Hz，只控制腿 1，其余电机保持失能。
  * 使能 / 失能仍由 Remote_Rx_Task 管（C 档、遥控断连 -> Robo_Stop），
  * 这里只看 Robo_Enable 和 Mode：
  *   N 档：位置保持。目标从使能时的位置斜坡走到 Target
@@ -374,7 +338,7 @@ void Chassis_Task(void *argument) {
  *         再扫一次要切回 N 再切 S
  * 每拍经 USB 按 JustFloat 发 6 个小端 float + 帧尾 00 00 80 7F：
  *   注入信号[N·m]、控制器输出[N·m]、实际下发总力矩[N·m]、
- *   速度反馈[RPM]、角度反馈[°]、帧序号（每拍加 1，× 0.002 s 即时间）
+ *   速度反馈[rad/s]、角度反馈[rad]、帧序号（每拍加 1，× 0.004 s 即时间）
  * 离线处理见 scripts/speed_loop_id.py
  * |===*/
 
@@ -398,12 +362,12 @@ typedef enum {
  */
 typedef struct {
   /* 参数：可在调试器里改；扫频参数在开始扫频那一拍生效 */
-  float Target;       // 保持角[°]（Total_Angle）
-  float Ramp_Speed;   // 目标斜坡速度[°/s]
-  float Settle_Tol;   // 到位判定：离 Target 不超过[°]
-  float Settle_Speed; // 到位判定：速度不超过[RPM]
+  float Target;       // 保持角[rad]（Total_Angle_Rad）
+  float Ramp_Speed;   // 目标斜坡速度[rad/s]
+  float Settle_Tol;   // 到位判定：离 Target 不超过[rad]
+  float Settle_Speed; // 到位判定：速度不超过[rad/s]
   float Settle_Time;  // 到位判定：连续满足的时长[s]
-  float Guard;        // 扫频中离起始角超过[°]就中止
+  float Guard;        // 扫频中离起始角超过[rad]就中止
   float Sweep_Pos_BW; // 扫频时弱位置环带宽[Hz]：拉住漂移，要远低于 F0
   float F0;           // 扫频起始频率[Hz]
   float F1;           // 扫频终止频率[Hz]
@@ -414,26 +378,26 @@ typedef struct {
   /* 状态 */
   Leg_Test_Phase_EnumTypeDef Phase;
   float Hold_Torque; // 到位期间控制器输出的平均值[N·m]，扫频时当常值前馈
-  float Sweep_Center; // 开始扫频时的角度[°]
+  float Sweep_Center; // 开始扫频时的角度[rad]
   uint32_t Abort;     // 越过 Guard 中止的次数
-  float Angle_Set;    // 斜坡后的角度目标[°]
+  float Angle_Set;    // 斜坡后的角度目标[rad]
   float Chirp_Out;    // 注入信号[N·m]
   float Ctrl_Out; // 控制器输出[N·m]（速度环输出，扫频时再加 Hold_Torque）
   float
       Total_Out; // 实际下发总力矩[N·m]（驱动限幅、失能置 0 之后的 dev->output）
-  float Speed;   // 本拍 PID 用的速度反馈[RPM]
+  float Speed;   // 本拍 PID 用的速度反馈[rad/s]
   uint32_t Frame; // 帧序号
   uint32_t Drop;  // USB 一直没空、缓冲满了丢掉的帧数
   Chirp_Struct_TypeDef Chirp;
 } Leg_Test_StructTypeDef;
 
 Leg_Test_StructTypeDef Leg_Test = {
-    .Target = -9.0f,
-    .Ramp_Speed = 20.0f,
-    .Settle_Tol = 10.0f,
-    .Settle_Speed = 2.0f,
+    .Target = (-9.0f * DEG_TO_RAD),
+    .Ramp_Speed = (20.0f * DEG_TO_RAD),
+    .Settle_Tol = (10.0f * DEG_TO_RAD),
+    .Settle_Speed = 2.0f * RPM_TO_RAD_S,
     .Settle_Time = 0.5f,
-    .Guard = 6.0f,
+    .Guard = (6.0f * DEG_TO_RAD),
     .Sweep_Pos_BW = 1.0f,
     .F0 = 5.0f,
     .F1 = 50.0f,
@@ -497,16 +461,16 @@ void Chassis_Task(void *argument) {
     motor_device_t *leg2_dev = Chassis.Leg[1].dev;
 
     //===| 腿 1 PID：同原 Chassis_Task |===
-    PID_Init(&Chassis.Leg[0].position_pid, 2, 0, 0, 0, 0, 200);
-    PID_Init(&Chassis.Leg[0].speed_pid, 50 * LEG_KT, 0, 0, 150 * LEG_KT,
-             8000 * LEG_KT, 16000 * LEG_KT);
+    joint_init_position(&Chassis.Leg[0], 12, 0, 0, 0, 0, 200 * RPM_TO_RAD_S);
+    joint_init_speed(&Chassis.Leg[0], 50 * LEG_KT * RAD_S_TO_RPM, 0, 0, 150 *
+    LEG_KT * RAD_S_TO_RPM, 8000 * LEG_KT, 16000 * LEG_KT);
 
     uint8_t run_last = 0U;
     uint32_t settle_cnt = 0U; // 到位条件连续满足的拍数
     float settle_sum = 0.0f; // 到位期间控制器输出的累加，求保持力矩用
 
     TickType_t xLastWakeTime = xTaskGetTickCount();
-    const TickType_t xFrequency = pdMS_TO_TICKS(4); // 500Hz 定点周期
+    const TickType_t xFrequency = pdMS_TO_TICKS(4); // 250Hz 定点周期
 
     for (;;) {
       // 腿 1 以外的电机保持失能（Robo_Restart 会把所有组都使能）
@@ -516,8 +480,8 @@ void Chassis_Task(void *argument) {
       }
 
       //===| 反馈快照：PID 计算和发送用同一份
-      float angle = leg->Total_Angle;
-      Leg_Test.Speed = leg->Speed_RPM;
+      float angle = leg->Total_Angle_Rad;
+      Leg_Test.Speed = leg->Velocity_RadS;
 
       // 应用已使能、电机也回了"已使能"才算在控制。刚开始控制的那一拍，
          //目标从当前实际位置起步（反馈和状态码在同一帧里更新，不会是旧位置）
@@ -583,14 +547,14 @@ void Chassis_Task(void *argument) {
        // Error_Last 是新的，D 项不会因为误差跳变冲一下。
        // 扫频时速度目标来自弱位置环：只有 P，目标是扫频起始角（不是 Target，
        // 否则带载静差会变成一个速度目标，把腿往 Target 拽）。
-       // 2π·BW 是 (rad/s)/rad，换成 RPM/° 要 ÷6。
+       // 2π·BW 是 (rad/s)/rad，直接使用 SI。
        // 扫频前后控制器总输出是连续的：腿停在扫频起点附近，位置环恢复后
        // 输出的就是原来那份保持力矩，正好接替 Hold_Torque
       PID_Position_Calculate(&Chassis.Leg[0].position_pid, Leg_Test.Angle_Set,
                              angle);
       float speed_set = Chassis.Leg[0].position_pid.Output;
       if (Leg_Test.Phase == LEG_TEST_SWEEP)
-        speed_set = 2.0f * PI * Leg_Test.Sweep_Pos_BW / 6.0f *
+        speed_set = CONTROL_TWO_PI * Leg_Test.Sweep_Pos_BW *
                     (Leg_Test.Sweep_Center - angle);
       PID_Position_Calculate(&Chassis.Leg[0].speed_pid, speed_set,
                              Leg_Test.Speed);

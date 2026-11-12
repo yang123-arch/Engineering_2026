@@ -71,6 +71,7 @@ int motor_device_register(motor_device_t *dev, uint16_t count) {
     d->enabled = 0U;
     d->index = (uint8_t)s_device_count;
     d->output = 0.0f;
+    d->feedback_count = 0U;
     d->next = NULL;
 
     if (s_device_tail == NULL) {
@@ -161,6 +162,7 @@ int motor_receive(FDCAN_HandleTypeDef *hfdcan, uint16_t id,
     /* If_Online 由驱动按协议置位，这里不能无条件置 1：达妙失能/报故障时
        照样回帧，框架一覆盖就永远判不出失联，恢复流程也就不会触发 */
     dev->ops->storage_data(dev, data);
+    dev->feedback_count++;
     return 0;
   }
 
@@ -180,11 +182,12 @@ void Get_TotalAngle_Speed(motor_data_t *data, float K) {
     return;
 
   float speed =
-      (data->Total_Angle - data->Total_Angle_Last) / dt * 60.0f / 360.0f;
+      (data->Total_Angle_Rad - data->Total_Angle_Last_Rad) / dt;
 
-  data->Total_Angle_Speed_RPM =
-      K * speed + (1.0f - K) * data->Total_Angle_Speed_RPM_Last;
-  data->Total_Angle_Speed_RPM_Last = data->Total_Angle_Speed_RPM;
+  data->Total_Angle_Speed_RPM_Last = data->Estimated_Velocity_RadS * RAD_S_TO_RPM;
+  data->Estimated_Velocity_RadS =
+      K * speed + (1.0f - K) * data->Estimated_Velocity_RadS;
 
-  data->Total_Angle_Last = data->Total_Angle;
+  data->Total_Angle_Last_Rad = data->Total_Angle_Rad;
+  motor_update_debug_units(data);
 }

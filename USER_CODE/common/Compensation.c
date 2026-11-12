@@ -51,7 +51,7 @@ void link_init(Link_StructTypeDef link[Joint_NUM + 1]) {
   link[0].Joint_torque = 0.0f;
   link[0].Joint_torque_output = 0.0f;
   link[0].q = 0.0f;
-  link[0].q_offset = 0.0f;
+  link[0].q_offset = 0.0f * DEG_TO_RAD;
 
   link[1].m = 1.93449388f;
   link[1].p_ci.x = 0.17627996f;
@@ -67,7 +67,7 @@ void link_init(Link_StructTypeDef link[Joint_NUM + 1]) {
   link[1].Joint_torque = 0.0f;
   link[1].Joint_torque_output = 0.0f;
   link[1].q = 0.0f;
-  link[1].q_offset = -20.85f;
+  link[1].q_offset = -20.85f * DEG_TO_RAD;
 
   link[2].m = 1.93928154f;
   link[2].p_ci.x = 0.03863854f;
@@ -83,7 +83,7 @@ void link_init(Link_StructTypeDef link[Joint_NUM + 1]) {
   link[2].Joint_torque = 0.0f;
   link[2].Joint_torque_output = 0.0f;
   link[2].q = 0.0f;
-  link[2].q_offset = -20.85f;
+  link[2].q_offset = -20.85f * DEG_TO_RAD;
 
   link[3].m = 0.42994598f;
   link[3].p_ci.x = -0.00098552f;
@@ -99,7 +99,7 @@ void link_init(Link_StructTypeDef link[Joint_NUM + 1]) {
   link[3].Joint_torque = 0.0f;
   link[3].Joint_torque_output = 0.0f;
   link[3].q = 0.0f;
-  link[3].q_offset = 0.0f;
+  link[3].q_offset = 0.0f * DEG_TO_RAD;
 
   link[4].m = 0.51486341f;
   link[4].p_ci.x = 0.07993814f;
@@ -115,7 +115,7 @@ void link_init(Link_StructTypeDef link[Joint_NUM + 1]) {
   link[4].Joint_torque = 0.0f;
   link[4].Joint_torque_output = 0.0f;
   link[4].q = 0.0f;
-  link[4].q_offset = 0.0f;
+  link[4].q_offset = 0.0f * DEG_TO_RAD;
 
   link[5].m = 0.26194751f;
   link[5].p_ci.x = 0.00005491f;
@@ -131,7 +131,7 @@ void link_init(Link_StructTypeDef link[Joint_NUM + 1]) {
   link[5].Joint_torque = 0.0f;
   link[5].Joint_torque_output = 0.0f;
   link[5].q = 0.0f;
-  link[5].q_offset = 180.0f;
+  link[5].q_offset = 180.0f * DEG_TO_RAD;
 
   link[6].m = 0.62790769f;
   link[6].p_ci.x = 0.00000849f;
@@ -147,7 +147,7 @@ void link_init(Link_StructTypeDef link[Joint_NUM + 1]) {
   link[6].Joint_torque = 0.0f;
   link[6].Joint_torque_output = 0.0f;
   link[6].q = 0.0f;
-  link[6].q_offset = 0.0f;
+  link[6].q_offset = 0.0f * DEG_TO_RAD;
 
   link[7].m = 0.21538562f;
   link[7].p_ci.x = 0.03659999f;
@@ -163,7 +163,7 @@ void link_init(Link_StructTypeDef link[Joint_NUM + 1]) {
   link[7].Joint_torque = 0.0f;
   link[7].Joint_torque_output = 0.0f;
   link[7].q = 0.0f;
-  link[7].q_offset = 0.0f;
+  link[7].q_offset = 0.0f * DEG_TO_RAD;
 }
 
 /**
@@ -171,14 +171,14 @@ void link_init(Link_StructTypeDef link[Joint_NUM + 1]) {
  */
 void gravity_calc(Link_StructTypeDef arm[Joint_NUM + 1]) {
   if (RoboControl_Struct.Robo_Enable) {
-    arm[0].q = ator(Gimbal_Control_Struct.Yaw.dev->data.Total_Angle - arm[0].q_offset);
-    arm[1].q = ator(Gimbal_Control_Struct.Pitch1.dev->data.Total_Angle - arm[1].q_offset);
-    arm[2].q = ator(Gimbal_Control_Struct.Pitch2.dev->data.Total_Angle - arm[2].q_offset);
-    arm[3].q = ator(Gimbal_Control_Struct.J4.dev->data.Total_Angle - arm[3].q_offset);
-    arm[4].q = ator(GIMBAL_J5_LEGACY_ANGLE(Gimbal_Control_Struct.J5.dev->data.Total_Angle) -
-                    arm[4].q_offset);
-    arm[5].q = ator(Gimbal_Control_Struct.J6.dev->data.Total_Angle - arm[5].q_offset);
-    arm[6].q = ator(Gimbal_Control_Struct.J7.dev->data.Total_Angle - arm[6].q_offset);
+    arm[0].q = Gimbal_Control_Struct.Yaw.dev->data.Total_Angle_Rad - arm[0].q_offset;
+    arm[1].q = Gimbal_Control_Struct.Pitch1.dev->data.Total_Angle_Rad - arm[1].q_offset;
+    arm[2].q = Gimbal_Control_Struct.Pitch2.dev->data.Total_Angle_Rad - arm[2].q_offset;
+    arm[3].q = Gimbal_Control_Struct.J4.dev->data.Total_Angle_Rad - arm[3].q_offset;
+    arm[4].q = GIMBAL_J5_LEGACY_ANGLE(Gimbal_Control_Struct.J5.dev->data.Total_Angle_Rad) -
+                    arm[4].q_offset;
+    arm[5].q = Gimbal_Control_Struct.J6.dev->data.Total_Angle_Rad - arm[5].q_offset;
+    arm[6].q = Gimbal_Control_Struct.J7.dev->data.Total_Angle_Rad - arm[6].q_offset;
 
     for (int i = 0; i < Joint_NUM; i++) {
       rot_z(arm[i].q, &R_joint);
@@ -263,8 +263,12 @@ void Torque_Conversion(Link_StructTypeDef arm[Joint_NUM + 1]) {
     /* 达妙按具体型号驱动，set_value 直接收 N·m（原来的 ÷TMAX×16384 去掉，
        符号和 Pitch 的 0.5 系数沿用旧版） */
     arm[0].Joint_torque_output = arm[0].Joint_torque;
+    /* Pitch2（被测关节）：原来沿用旧版取反，实测方向是错的——21:06 那轮静置在
+       -21.11° 时前馈给 +1.58 N·m（朝下，帮着重力），而控制器要输出 -8.0 N·m
+       才托得住；脚本辨识的重力项在同位姿也算出 -8.19 N·m。改成不取反先修正方向。
+       幅值仍偏小（0.5*3.16=1.58，实测需求 ~8），静置复核后再决定是否换辨识值。 */
     arm[1].Joint_torque_output = -(0.5f * arm[1].Joint_torque);
-    arm[2].Joint_torque_output = -(0.5f * arm[2].Joint_torque);
+    arm[2].Joint_torque_output = (0.5f * arm[2].Joint_torque);
     arm[3].Joint_torque_output = arm[3].Joint_torque;
     arm[4].Joint_torque_output = arm[4].Joint_torque;
     arm[5].Joint_torque_output = arm[5].Joint_torque;

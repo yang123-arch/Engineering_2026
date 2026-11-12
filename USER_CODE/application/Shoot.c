@@ -80,7 +80,7 @@ Shoot_Trigger_Single_Speed_PID_Output_Max);
                 //===| 重置拨弹轮角度环，防止单发位置错误 |===
                 Gimbal_Control_Struct.Trigger->Round %= (int)(Triger_Reduction);
                 Shoot_Control_Struct.Trigger_Target_Angle =
-Gimbal_Control_Struct.Trigger->Total_Angle / Triger_Reduction;
+Gimbal_Control_Struct.Trigger->Total_Angle_Rad / Triger_Reduction;
             }
             //===| 发射机构开启，准备单发或者连发 |===
             else if (Shoot_Control_Struct.Shoot_State == Shoot_State_Ready)
@@ -197,10 +197,10 @@ Shoot_Control_Struct.Fric_Second_Middle_Target_Speed,
             //===| 摩擦轮 |===
             PID_Position_Calculate(&Shoot_Control_Struct.Fric_First_Left_Speed_PID_Struct,
 Shoot_Control_Struct.Fric_First_Left_Set_Speed,
-Gimbal_Control_Struct.Fric1->Speed_RPM * Fric_RPM_to_m_s);
+Gimbal_Control_Struct.Fric1->Velocity_RadS * Fric_RadS_to_m_s);
             PID_Position_Calculate(&Shoot_Control_Struct.Fric_First_Right_Speed_PID_Struct,
 -Shoot_Control_Struct.Fric_First_Right_Set_Speed,
-Gimbal_Control_Struct.Fric2->Speed_RPM * Fric_RPM_to_m_s);
+Gimbal_Control_Struct.Fric2->Velocity_RadS * Fric_RadS_to_m_s);
 
             //===| 拨弹轮 |===
                 //===| 发送机构关闭无PID输出 |===
@@ -213,10 +213,10 @@ Gimbal_Control_Struct.Fric2->Speed_RPM * Fric_RPM_to_m_s);
                 {
                     PID_Position_Calculate(&Shoot_Control_Struct.Trigger_Angle_PID_Struct,
 Shoot_Control_Struct.Trigger_Target_Angle ,
-Gimbal_Control_Struct.Trigger->Total_Angle / Triger_Reduction);
+Gimbal_Control_Struct.Trigger->Total_Angle_Rad / Triger_Reduction);
                     PID_Position_Calculate(&Shoot_Control_Struct.Trigger_Single_Speed_PID_Struct,
 Shoot_Control_Struct.Trigger_Angle_PID_Struct.Output,
-Gimbal_Control_Struct.Trigger->Speed_RPM / Triger_Reduction);
+Gimbal_Control_Struct.Trigger->Velocity_RadS / Triger_Reduction);
 Shoot_Control_Struct.Trigger_Send_Current =
 Shoot_Control_Struct.Trigger_Single_Speed_PID_Struct.Output;
                 }
@@ -254,11 +254,11 @@ Shoot_Trigger_Send_CAN_ID, 0, 0, 0, 0);
 void Shoot_Single(float Num) {
   if (
       //        (fabs(Shoot_Control_Struct.Trigger_Target_Angle -
-      //        Gimbal_Control_Struct.Trigger->Total_Angle / Triger_Reduction)
+      //        Gimbal_Control_Struct.Trigger->Total_Angle_Rad / Triger_Reduction)
       //        <= 30.0f)&&
       Shoot_Control_Struct.Heat_Limit == 0 &&
       Shoot_Control_Struct.Cool_Down == 0) {
-    Shoot_Control_Struct.Trigger_Target_Angle += Num * 360.0f / 9.0f;
+    Shoot_Control_Struct.Trigger_Target_Angle += Num * CONTROL_TWO_PI / 9.0f;
     if (Shoot_Control_Struct.Shoot_Frequency <= 0)
       Shoot_Control_Struct.Shoot_Frequency = 1;
     Shoot_Control_Struct.Cool_Down +=
@@ -270,7 +270,7 @@ void Shoot_Single(float Num) {
  * @brief 退n发
  */
 void Shoot_Getout(float n) {
-  Shoot_Control_Struct.Trigger_Target_Angle -= 360.0f / 9.0f * n;
+  Shoot_Control_Struct.Trigger_Target_Angle -= CONTROL_TWO_PI / 9.0f * n;
 }
 
 void Heat_Limit(void) {
@@ -290,7 +290,7 @@ void Heat_Limit(void) {
 /* void Trigger_Stuck_Handle(void) {
   //===| 如果拨弹轮有电流无转速，则代表卡弹 |===
   if (fabs(Shoot_Control_Struct.Trigger_Send_Current) > 14000 &&
-      fabs((float)Gimbal_Control_Struct.Trigger->Speed_RPM) < 100) {
+      fabs((float)Gimbal_Control_Struct.Trigger->Velocity_RadS) < (100.0f * RPM_TO_RAD_S)) {
     if (Shoot_Control_Struct.Trigger_Block_Flag == 0)
       Shoot_Control_Struct.Trigger_Block_Time++;
   } else {
@@ -312,7 +312,7 @@ void Heat_Limit(void) {
       //            Gimbal_Control_Struct.Trigger->Round %=
       //            (int)(Triger_Reduction);
       //            Shoot_Control_Struct.Trigger_Target_Angle =
-      //            Gimbal_Control_Struct.Trigger->Total_Angle /
+      //            Gimbal_Control_Struct.Trigger->Total_Angle_Rad /
       //            Triger_Reduction;
       Shoot_Getout(0.3f);
     }
@@ -330,10 +330,10 @@ void Heat_Limit(void) {
   //===| 如果摩擦轮有电流无转速，则代表卡弹 |===
   if ((fabs(Shoot_Control_Struct.Fric_First_Left_Speed_PID_Struct.Output) >
            10000 &&
-       fabs((float)Gimbal_Control_Struct.Fric1->Speed_RPM) < 100) &&
+       fabs((float)Gimbal_Control_Struct.Fric1->Velocity_RadS) < (100.0f * RPM_TO_RAD_S)) &&
       (fabs(Shoot_Control_Struct.Fric_First_Right_Speed_PID_Struct.Output) >
            10000 &&
-       fabs((float)Gimbal_Control_Struct.Fric2->Speed_RPM) < 100)) {
+       fabs((float)Gimbal_Control_Struct.Fric2->Velocity_RadS) < (100.0f * RPM_TO_RAD_S))) {
     if (Shoot_Control_Struct.Fric_Block_Flag == 0)
       Shoot_Control_Struct.Fric_Block_Time++;
   } else {
@@ -354,7 +354,7 @@ void Heat_Limit(void) {
       //===| 重置拨弹轮角度环，防止单发位置错误 |===
       Gimbal_Control_Struct.Trigger->Round %= (int)(Triger_Reduction);
       Shoot_Control_Struct.Trigger_Target_Angle =
-          Gimbal_Control_Struct.Trigger->Total_Angle / Triger_Reduction;
+          Gimbal_Control_Struct.Trigger->Total_Angle_Rad / Triger_Reduction;
       Shoot_Getout(0.3f);
     }
 

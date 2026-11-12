@@ -2,25 +2,26 @@
 #define __Shoot__
 
 #include "main.h"
+#include "control_units.h"
 #include "CAN_Driver.h"
 #include "PID.h"
 
 /*===| 发射电机PID参数 |===*/
 #define Shoot_Fric_Speed_PID_Kp                 5000.0f
-#define Shoot_Fric_Speed_PID_Ki                 10.0f
-#define Shoot_Fric_Speed_PID_Kd                 0.0f
+#define Shoot_Fric_Speed_PID_Ki                 (10.0f) * 1000.0f
+#define Shoot_Fric_Speed_PID_Kd                 (0.0f) * 0.001f
 #define Shoot_Fric_Speed_PID_I_Output_Max       200.0f
 #define Shoot_Fric_Speed_PID_Output_Max         13000.0f
 
-#define Shoot_Trigger_Angle_PID_Kp               10.0f
-#define Shoot_Trigger_Angle_PID_Ki               0.0f
-#define Shoot_Trigger_Angle_PID_Kd               100.0f
-#define Shoot_Trigger_Angle_PID_I_Output_Max     0.0f
-#define Shoot_Trigger_Angle_PID_Output_Max       200.0f
+#define Shoot_Trigger_Angle_PID_Kp               (10.0f) * 6.0f
+#define Shoot_Trigger_Angle_PID_Ki               (0.0f) * 6000.0f
+#define Shoot_Trigger_Angle_PID_Kd               (100.0f) * 0.006f
+#define Shoot_Trigger_Angle_PID_I_Output_Max     (0.0f) * RPM_TO_RAD_S
+#define Shoot_Trigger_Angle_PID_Output_Max       (200.0f) * RPM_TO_RAD_S
 
-#define Shoot_Trigger_Single_Speed_PID_Kp               1000.0f
-#define Shoot_Trigger_Single_Speed_PID_Ki               5.0f
-#define Shoot_Trigger_Single_Speed_PID_Kd               0.0f
+#define Shoot_Trigger_Single_Speed_PID_Kp               (1000.0f) * RAD_S_TO_RPM
+#define Shoot_Trigger_Single_Speed_PID_Ki               (5.0f) * (1000.0f * RAD_S_TO_RPM)
+#define Shoot_Trigger_Single_Speed_PID_Kd               (0.0f) * (0.001f * RAD_S_TO_RPM)
 #define Shoot_Trigger_Single_Speed_PID_I_Output_Max     3000.0f
 #define Shoot_Trigger_Single_Speed_PID_Output_Max       15000.0f
 
@@ -57,7 +58,7 @@ typedef struct
     float Fric_Second_Right_Set_Speed;
     float Fric_Second_Middle_Set_Speed;
     
-    float Trigger_Target_Angle;
+    float Trigger_Target_Angle; // rad
     
     
     /*===| PID结构体 |===*/
