@@ -119,8 +119,55 @@ void HAL_FDCAN_TxFifoEmptyCallback(FDCAN_HandleTypeDef *hfdcan) {
 }
 
 /**
- * @brief CAN 发送任务：遍历 3 条 CAN，每轮把每条总线上排队的帧尽量塞进
- *        硬件 FIFO（直到队空或 FIFO 满），一条都发不出去才阻塞等唤醒
+ * @brief 排空一轮：遍历 3 条 CAN，把每条总线上排队的帧尽量塞进硬件 FIFO
+ *        （直到队空或 FIFO 满）
+ * @return 1 = 本轮至少发出了一帧；0 = 一帧都没发出去
+ */
+static uint8_t CAN_TX_Drain(void) {
+  uint8_t sent = 0U;
+
+  for (uint8_t i = 0; i < 3U; i++) {
+    can_bus_tx_t *bus = &s_can_buses[i];
+
+    /* 排空本总线：硬件 FIFO 有 3 格，一轮最多补 3 帧 */
+    while (RingBuffer_Count(bus->queue) != 0U &&
+           HAL_FDCAN_GetTxFifoFreeLevel(bus->hfdcan) != 0U) {
+      can_tx_msg_t msg;
+      uint32_t primask = CAN_EnterCritical();
+      uint8_t rd = RingBuffer_Read(bus->queue, &msg, 1U);
+      CAN_ExitCritical(primask);
+      if (rd != RB_OK)
+        break;
+      FDCAN_TxHeaderTypeDef hdr;
+      hdr.Identifier = msg.id;
+      hdr.IdType = FDCAN_STANDARD_ID;
+      hdr.TxFrameType = FDCAN_DATA_FRAME;
+      hdr.DataLength = FDCAN_DLC_BYTES_8;
+      hdr.ErrorStateIndicator = FDCAN_ESI_ACTIVE;
+      hdr.BitRateSwitch = FDCAN_BRS_OFF;
+      hdr.FDFormat = FDCAN_CLASSIC_CAN;
+      hdr.TxEventFifoControl = FDCAN_NO_TX_EVENTS;
+      hdr.MessageMarker = 0;
+
+      if (HAL_FDCAN_AddMessageToTxFifoQ(bus->hfdcan, &hdr, msg.data) != HAL_OK)
+        break;
+      sent = 1U;
+    }
+  }
+
+  return sent;
+}
+
+/**
+ * @brief 手动排空一轮发送队列（给不启动 RTOS 内核的临时工具用）
+ * @note  内核运行时队列由 CAN_TX_Task 消费，不要再调本函数；
+ *        否则两边会同时出队（出队虽在临界区里，但帧顺序会乱）
+ */
+void CAN_TX_Flush(void) { (void)CAN_TX_Drain(); }
+
+/**
+ * @brief CAN 发送任务：每轮把三条总线上排队的帧尽量塞进硬件 FIFO，
+ *        一条都发不出去才阻塞等唤醒
  * @note  原先"一轮一条总线只发一帧"在满负荷时发送速率跟不上下发速率，
  *        队列被"覆盖最旧"策略持续丢帧，电机表现为抽搐/不按指令运行
  */
@@ -128,39 +175,7 @@ void CAN_TX_Task(void *argument) {
   (void)argument;
 
   for (;;) {
-    uint8_t sent = 0U;
-
-    for (uint8_t i = 0; i < 3U; i++) {
-      can_bus_tx_t *bus = &s_can_buses[i];
-
-      /* 排空本总线：硬件 FIFO 有 3 格，一轮最多补 3 帧 */
-      while (RingBuffer_Count(bus->queue) != 0U &&
-             HAL_FDCAN_GetTxFifoFreeLevel(bus->hfdcan) != 0U) {
-        can_tx_msg_t msg;
-        uint32_t primask = CAN_EnterCritical();
-        uint8_t rd = RingBuffer_Read(bus->queue, &msg, 1U);
-        CAN_ExitCritical(primask);
-        if (rd != RB_OK)
-          break;
-        FDCAN_TxHeaderTypeDef hdr;
-        hdr.Identifier = msg.id;
-        hdr.IdType = FDCAN_STANDARD_ID;
-        hdr.TxFrameType = FDCAN_DATA_FRAME;
-        hdr.DataLength = FDCAN_DLC_BYTES_8;
-        hdr.ErrorStateIndicator = FDCAN_ESI_ACTIVE;
-        hdr.BitRateSwitch = FDCAN_BRS_OFF;
-        hdr.FDFormat = FDCAN_CLASSIC_CAN;
-        hdr.TxEventFifoControl = FDCAN_NO_TX_EVENTS;
-        hdr.MessageMarker = 0;
-
-        if (HAL_FDCAN_AddMessageToTxFifoQ(bus->hfdcan, &hdr, msg.data) !=
-            HAL_OK)
-          break;
-        sent = 1U;
-      }
-    }
-
-    if (sent == 0U) {
+    if (CAN_TX_Drain() == 0U) {
       /* 三条 CAN 都没发出去：要么队列全空，要么硬件 FIFO 全满。
          阻塞等唤醒：入队或 TX FIFO 空，都会来通知。 */
       (void)osThreadFlagsWait(CAN_TX_FLAG_WAKEUP, osFlagsWaitAny,

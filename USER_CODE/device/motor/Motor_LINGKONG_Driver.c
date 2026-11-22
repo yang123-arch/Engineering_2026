@@ -45,20 +45,18 @@ void Motor_LK_Storage_Data(uint8_t *Data, Motor_Data_StructTypeDef *data) {
   data->Velocity_RadS = (int16_t)(Data[5] << 8 | Data[4]) * (RPM_TO_RAD_S / 60.0f);
   data->Encoder = (uint16_t)(Data[7] << 8 | Data[6]);           // 0~65535
 
-  data->Angle_Rad = data->Encoder * CONTROL_TWO_PI / 65536.0f;
+  float raw_angle = data->Encoder * CONTROL_TWO_PI / 65536.0f;
 
   /*===| 得到总角度值 |===*/
   if (data->Position_Initialized && data->Encoder - data->Encoder_Last > 32768)
     data->Round--;
   else if (data->Position_Initialized && data->Encoder - data->Encoder_Last < -32768)
     data->Round++;
-  data->Total_Angle_Rad = CONTROL_TWO_PI * (data->Round + data->Encoder / 65536.0f);
+  float raw_total = CONTROL_TWO_PI * (data->Round + data->Encoder / 65536.0f);
 
   /*===| 记录状态 |===*/
   data->Encoder_Last = data->Encoder;
-  data->Angle_Last_Rad = data->Angle_Rad;
-  data->Position_Initialized = 1U;
-  motor_update_debug_units(data);
+  motor_store_position(data, raw_angle, raw_total);
 
   data->If_Online = 1;
 }
@@ -89,11 +87,10 @@ void Motor_LK_CMD_ClearErr(FDCAN_HandleTypeDef *hfdcan, uint16_t CAN_ID) {
 }
 
 /**
- * @brief 凌空电机设置零点
+ * @brief 将已注册凌空电机当前位置设为软件零点（不发送硬件设零命令）
  */
 void Motor_LK_CMD_SetZero(FDCAN_HandleTypeDef *hfdcan, uint16_t CAN_ID) {
-  uint8_t LK_SetZero_Data[8] = {0x19, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
-  CAN_Send_Data(hfdcan, CAN_ID, LK_SetZero_Data);
+  motor_set_zero(motor_find_by_tx_id(hfdcan, CAN_ID));
 }
 
 /**
@@ -171,11 +168,6 @@ static int Motor_LK_Ops_Disable(motor_device_t *dev) {
 
 static int Motor_LK_Ops_Clear(motor_device_t *dev) {
   Motor_LK_CMD_ClearErr(dev->hfdcan, dev->tx_id);
-  return 0;
-}
-
-static int Motor_LK_Ops_SetZero(motor_device_t *dev) {
-  Motor_LK_CMD_SetZero(dev->hfdcan, dev->tx_id);
   return 0;
 }
 
@@ -289,7 +281,7 @@ static const motor_ops_t s_lk_ops = {
     .enable = Motor_LK_Ops_Enable,
     .disable = Motor_LK_Ops_Disable,
     .clear = Motor_LK_Ops_Clear,
-    .set_zero = Motor_LK_Ops_SetZero,
+    .set_zero = motor_set_current_zero,
     .recover = Motor_LK_Ops_Recover,
     .storage_data = Motor_LK_Ops_StorageData,
     .set_value = Motor_LK_Ops_SetValue,

@@ -106,11 +106,10 @@ void Motor_DM_CMD_Disable(FDCAN_HandleTypeDef *hfdcan, uint16_t CAN_ID) {
 }
 
 /**
- * @brief 达妙电机设置零点
+ * @brief 将已注册达妙电机当前位置设为软件零点（不发送硬件设零命令）
  */
 void Motor_DM_CMD_SetZero(FDCAN_HandleTypeDef *hfdcan, uint16_t CAN_ID) {
-  uint8_t DM_SetZero_Data[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE};
-  CAN_Send_Data(hfdcan, CAN_ID, DM_SetZero_Data);
+  motor_set_zero(motor_find_by_tx_id(hfdcan, CAN_ID));
 }
 
 /**
@@ -236,7 +235,7 @@ void Motor_DM_Storage_Data(uint8_t *Data, Motor_Data_StructTypeDef *data,
   int temperature = Data[6];
 
   /*===| 转移数据 |===*/
-  data->Angle_Rad = DM_uint_to_float(p_int, -q_limit, q_limit, 16);
+  float raw_angle = DM_uint_to_float(p_int, -q_limit, q_limit, 16);
   data->Velocity_RadS = DM_uint_to_float(v_int, -v_limit, v_limit, 12);
 
   if (t_limit <= 0.0f)
@@ -246,16 +245,13 @@ void Motor_DM_Storage_Data(uint8_t *Data, Motor_Data_StructTypeDef *data,
 
   /* 协议位置回绕跨度为 2*PMAX；4340 的 PMAX=12.5，不能按 2π 解圈。 */
   if (data->Position_Initialized != 0U) {
-    float delta = data->Angle_Rad - data->Angle_Last_Rad;
+    float delta = raw_angle - data->Raw_Angle_Rad;
     if (delta > q_limit)
       data->Round--;
     else if (delta < -q_limit)
       data->Round++;
   }
-  data->Position_Initialized = 1U;
-  data->Total_Angle_Rad = 2.0f * q_limit * data->Round + data->Angle_Rad;
-  data->Angle_Last_Rad = data->Angle_Rad;
-  motor_update_debug_units(data);
+  motor_store_position(data, raw_angle, 2.0f * q_limit * data->Round + raw_angle);
   data->Error = ErrCode;
 
   /* 在线标志不在这里置：算不算在线要和"应用想让它使能还是失能"比，
@@ -312,20 +308,18 @@ void Motor_DM1to4_Storage_Data(uint8_t *Data, Motor_Data_StructTypeDef *data) {
   data->Torque = (int16_t)(Data[4] << 8 | Data[5]);
   data->Temperature = (int8_t)(Data[6]);
 
-  data->Angle_Rad = (data->Encoder - 4096.0f) * CONTROL_PI / 4096.0f;
+  float raw_angle = (data->Encoder - 4096.0f) * CONTROL_PI / 4096.0f;
 
   /*===| 得到总角度值 |===*/
   if (data->Position_Initialized && data->Encoder - data->Encoder_Last > 4096)
     data->Round--;
   else if (data->Position_Initialized && data->Encoder - data->Encoder_Last < -4096)
     data->Round++;
-  data->Total_Angle_Rad = CONTROL_TWO_PI * (data->Round + data->Encoder / 8192.0f);
+  float raw_total = CONTROL_TWO_PI * (data->Round + data->Encoder / 8192.0f);
 
   /*===| 记录状态 |===*/
   data->Encoder_Last = data->Encoder;
-  data->Angle_Last_Rad = data->Angle_Rad;
-  data->Position_Initialized = 1U;
-  motor_update_debug_units(data);
+  motor_store_position(data, raw_angle, raw_total);
 
   data->If_Online = 1;
 }
@@ -389,11 +383,6 @@ static int Motor_DM_Ops_Disable(motor_device_t *dev) {
 
 static int Motor_DM_Ops_Clear(motor_device_t *dev) {
   Motor_DM_CMD_ClearErr(dev->hfdcan, dev->tx_id);
-  return 0;
-}
-
-static int Motor_DM_Ops_SetZero(motor_device_t *dev) {
-  Motor_DM_CMD_SetZero(dev->hfdcan, dev->tx_id);
   return 0;
 }
 
@@ -523,7 +512,7 @@ static const motor_ops_t s_dm_ops = {
     .enable = Motor_DM_Ops_Enable,
     .disable = Motor_DM_Ops_Disable,
     .clear = Motor_DM_Ops_Clear,
-    .set_zero = Motor_DM_Ops_SetZero,
+    .set_zero = motor_set_current_zero,
     .recover = Motor_DM_Ops_Recover,
     .storage_data = Motor_DM_Ops_StorageData,
     .set_value = Motor_DM_Ops_SetValue,
@@ -908,7 +897,7 @@ static const motor_ops_t s_dm1to4_ops = {
     .enable = Motor_DM1to4_Ops_Enable,
     .disable = Motor_DM1to4_Ops_Disable,
     .clear = Motor_DM1to4_Ops_Clear,
-    .set_zero = NULL, // 一拖四无设置零点指令
+    .set_zero = motor_set_current_zero,
     .recover = Motor_DM1to4_Ops_Recover,
     .storage_data = Motor_DM_Ops_StorageData1to4,
     .set_value = Motor_DM1to4_Ops_SetValue,

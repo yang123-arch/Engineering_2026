@@ -6,6 +6,7 @@
 #include "motor_core.h"
 #include "CAN_Driver.h"
 #include "DWT.h"
+#include <math.h>
 
 /*===| 全局链表头：驱动表与设备表 |===*/
 static motor_driver_t *s_driver_head = NULL;
@@ -72,6 +73,7 @@ int motor_device_register(motor_device_t *dev, uint16_t count) {
     d->index = (uint8_t)s_device_count;
     d->output = 0.0f;
     d->feedback_count = 0U;
+    d->feedback_cycle = 0U;
     d->next = NULL;
 
     if (s_device_tail == NULL) {
@@ -146,6 +148,40 @@ motor_device_t *motor_find_by_name(const char *name) {
   return NULL;
 }
 
+motor_device_t *motor_find_by_tx_id(FDCAN_HandleTypeDef *hfdcan, uint16_t tx_id) {
+  if (hfdcan == NULL)
+    return NULL;
+  for (motor_device_t *dev = s_device_head; dev != NULL; dev = dev->next) {
+    if (dev->hfdcan == hfdcan && dev->tx_id == tx_id)
+      return dev;
+  }
+  return NULL;
+}
+
+int motor_set_zero_offset(motor_device_t *dev, float zero_offset_rad) {
+  if (dev == NULL || !isfinite(zero_offset_rad))
+    return -1;
+  /* 反馈由 CAN 中断更新，修改零点与重算反馈必须在同一个临界区完成。 */
+  uint32_t primask = motor_enter_critical();
+  dev->data.Zero_Offset_Rad = zero_offset_rad;
+  if (dev->data.Position_Initialized != 0U)
+    motor_store_position(&dev->data, dev->data.Raw_Angle_Rad,
+                         dev->data.Raw_Total_Angle_Rad);
+  motor_exit_critical(primask);
+  return 0;
+}
+
+int motor_set_current_zero(motor_device_t *dev) {
+  if (dev == NULL)
+    return -1;
+  uint32_t primask = motor_enter_critical();
+  int result = -1;
+  if (dev->data.Position_Initialized != 0U)
+    result = motor_set_zero_offset(dev, dev->data.Raw_Total_Angle_Rad);
+  motor_exit_critical(primask);
+  return result;
+}
+
 int motor_receive(FDCAN_HandleTypeDef *hfdcan, uint16_t id,
                   const uint8_t *data) {
   if (hfdcan == NULL || data == NULL)
@@ -161,7 +197,9 @@ int motor_receive(FDCAN_HandleTypeDef *hfdcan, uint16_t id,
 
     /* If_Online 由驱动按协议置位，这里不能无条件置 1：达妙失能/报故障时
        照样回帧，框架一覆盖就永远判不出失联，恢复流程也就不会触发 */
+    uint32_t rx_cycle = DWT->CYCCNT;
     dev->ops->storage_data(dev, data);
+    dev->feedback_cycle = rx_cycle;
     dev->feedback_count++;
     return 0;
   }

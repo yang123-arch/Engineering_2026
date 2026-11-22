@@ -16,7 +16,7 @@ extern USBD_HandleTypeDef hUsbDeviceFS;
  *        下一次调用返回 USBD_OK 时，上一包一定已经发完
  * @return USBD_OK 已开始发送；USBD_BUSY 上一包还没发完；USBD_FAIL USB 还没枚举
  */
-uint8_t USB_Send(uint8_t *Data, uint8_t Length) {
+uint8_t USB_Send(uint8_t *Data, uint16_t Length) {
   /* 没插电脑、还没枚举时 CDC 句柄为空，CDC_Transmit_FS 会解引用空指针 */
   if (hUsbDeviceFS.pClassData == NULL)
     return USBD_FAIL;

@@ -104,6 +104,7 @@ int Motor_DM_SetMITParams(motor_device_t *dev, float p, float v, float kp,
 /*===| 底层协议函数：需手动指定 CAN 总线与 ID |===*/
 void Motor_DM_CMD_Enable(FDCAN_HandleTypeDef *hfdcan, uint16_t CAN_ID);
 void Motor_DM_CMD_Disable(FDCAN_HandleTypeDef *hfdcan, uint16_t CAN_ID);
+/* 兼容入口：查找已注册设备并修改软件零点；推荐 motor_set_zero(dev)。 */
 void Motor_DM_CMD_SetZero(FDCAN_HandleTypeDef *hfdcan, uint16_t CAN_ID);
 void Motor_DM_CMD_ClearErr(FDCAN_HandleTypeDef *hfdcan, uint16_t CAN_ID);
 

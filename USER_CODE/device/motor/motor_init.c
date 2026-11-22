@@ -57,8 +57,17 @@
    达妙侧用具体型号：q/v/t 量程等于电机寄存器（Motor_DMAIAO_Type.h），
    set_value 收 N·m，data->Torque 也是 N·m。Chassis.c / Gimbal.c 的 PID 参数
    按 MOTOR_DM_DJI_K_X 从旧工程整定值换算过来，输出和用 DM_DJI 时一致。
-   要用 Motor_DM_read 读寄存器时，把要读的行改成 MOTOR_TYPE_DM_READ。*/
+   Motor_DM_read 寄存器读写工具：Motor_DM_read.h 的 MOTOR_DM_READ_MODE = 1 时，下面云台组里
+   的达妙行自动挂到 MOTOR_TYPE_DM_READ（用 GIMBAL_DM 包一层），其余设备不变；
+   正常模式下 GIMBAL_DM(x) 就是 x。底盘达妙（8009P）不在工具范围内。*/
+#if MOTOR_DM_READ_MODE
+#define GIMBAL_DM(type) MOTOR_TYPE_DM_READ
+#else
+#define GIMBAL_DM(type) (type)
+#endif
 
+/* 软件零点为原始反馈中代表 q=0 的位置[rad]；未指定的设备静态初始化为 0。
+ * 控制反馈 q = q_raw - Zero_Offset_Rad；运行时设零不会保存到电机 Flash。 */
 motor_device_t g_motor_devices[] = {
     /* name      type_id            group                hfdcan    tx_id
      * rx_id
@@ -81,28 +90,29 @@ motor_device_t g_motor_devices[] = {
     {"chassis_leg2", MOTOR_TYPE_DM_8009P, MOTOR_GROUP_CHASSIS,
      &Chassis_Leg2_CAN, Chassis_Leg2_Send_CAN_ID, Chassis_Leg2_Feedback_CAN_ID},
 
-    {"gimbal_yaw", MOTOR_TYPE_DM_8006, MOTOR_GROUP_GIMBAL, &Gimbal_Yaw_CAN,
-     Gimbal_Yaw_Send_CAN_ID, Gimbal_Yaw_Feedback_CAN_ID},
-    {"gimbal_pitch1", MOTOR_TYPE_DM_8009, MOTOR_GROUP_GIMBAL,
+    {"gimbal_yaw", GIMBAL_DM(MOTOR_TYPE_DM_8006), MOTOR_GROUP_GIMBAL,
+     &Gimbal_Yaw_CAN, Gimbal_Yaw_Send_CAN_ID, Gimbal_Yaw_Feedback_CAN_ID},
+    {"gimbal_pitch1", GIMBAL_DM(MOTOR_TYPE_DM_8009), MOTOR_GROUP_GIMBAL,
      &Gimbal_Pitch1_CAN, Gimbal_Pitch1_Send_CAN_ID,
-     Gimbal_Pitch1_Feedback_CAN_ID},
-    {"gimbal_pitch2", MOTOR_TYPE_DM_8009, MOTOR_GROUP_GIMBAL,
+     Gimbal_Pitch1_Feedback_CAN_ID, .data = {.Zero_Offset_Rad = -0.8724f}},
+    {"gimbal_pitch2", GIMBAL_DM(MOTOR_TYPE_DM_8009), MOTOR_GROUP_GIMBAL,
      &Gimbal_Pitch2_CAN, Gimbal_Pitch2_Send_CAN_ID,
-     Gimbal_Pitch2_Feedback_CAN_ID},
+     Gimbal_Pitch2_Feedback_CAN_ID, .data = {.Zero_Offset_Rad = -0.4215f}},
     {"camera_y", MOTOR_TYPE_DJI_LEGACY, MOTOR_GROUP_GIMBAL, &Camera_Y_CAN,
      Gimbal_Camera_Y_Send_CAN_ID, Gimbal_Camera_Y_Feedback_CAN_ID},
     {"camera_x", MOTOR_TYPE_DJI_LEGACY, MOTOR_GROUP_GIMBAL, &Camera_X_CAN,
      Gimbal_Camera_X_Send_CAN_ID, Gimbal_Camera_X_Feedback_CAN_ID},
-    {"gimbal_j4", MOTOR_TYPE_DM_4310, MOTOR_GROUP_GIMBAL, &Gimbal_J4_CAN,
-     Gimbal_J4_Send_CAN_ID, Gimbal_J4_Feedback_CAN_ID},
-    {"gimbal_j5", MOTOR_TYPE_DM_4340, MOTOR_GROUP_GIMBAL, &Gimbal_J5_CAN,
-     Gimbal_J5_Send_CAN_ID, Gimbal_J5_Feedback_CAN_ID},
-    {"gimbal_j6", MOTOR_TYPE_DM_4310, MOTOR_GROUP_GIMBAL, &Gimbal_J6_CAN,
-     Gimbal_J6_Send_CAN_ID, Gimbal_J6_Feedback_CAN_ID},
+    {"gimbal_j4", GIMBAL_DM(MOTOR_TYPE_DM_4310), MOTOR_GROUP_GIMBAL,
+     &Gimbal_J4_CAN, Gimbal_J4_Send_CAN_ID, Gimbal_J4_Feedback_CAN_ID},
+    {"gimbal_j5", GIMBAL_DM(MOTOR_TYPE_DM_4340), MOTOR_GROUP_GIMBAL,
+     &Gimbal_J5_CAN, Gimbal_J5_Send_CAN_ID, Gimbal_J5_Feedback_CAN_ID},
+    {"gimbal_j6", GIMBAL_DM(MOTOR_TYPE_DM_4310), MOTOR_GROUP_GIMBAL,
+     &Gimbal_J6_CAN, Gimbal_J6_Send_CAN_ID, Gimbal_J6_Feedback_CAN_ID},
     {"gimbal_j7", MOTOR_TYPE_LK_MG4010E, MOTOR_GROUP_GIMBAL, &Gimbal_J7_CAN,
-     Gimbal_J7_Send_CAN_ID, Gimbal_J7_Feedback_CAN_ID},
-    {"gimbal_clap", MOTOR_TYPE_DM_3507, MOTOR_GROUP_GIMBAL, &Gimbal_Clap_CAN,
-     Gimbal_Clap_Send_CAN_ID, Gimbal_Clap_Feedback_CAN_ID},
+     Gimbal_J7_Send_CAN_ID, Gimbal_J7_Feedback_CAN_ID,
+     .data = {.Zero_Offset_Rad = 3.0f}},
+    {"gimbal_clap", GIMBAL_DM(MOTOR_TYPE_DM_3507), MOTOR_GROUP_GIMBAL,
+     &Gimbal_Clap_CAN, Gimbal_Clap_Send_CAN_ID, Gimbal_Clap_Feedback_CAN_ID},
 };
 
 const uint16_t g_motor_device_count =
@@ -157,7 +167,9 @@ static inline void Motor_Driver_Register_All(void) {
   Motor_DAMIAO_Register();   // 达妙：各单机型号 + DM_DJI + 一拖四
   Motor_DJI_Register();      // 大疆：3508/2006/6020
   Motor_LINGKONG_Register(); // 凌空：MG6010/MG8010
-  // Motor_DM_Read_Register();  // 达妙寄存器读取（临时，见 Motor_DM_read.h）
+#if MOTOR_DM_READ_MODE
+  Motor_DM_Read_Register(); // 达妙寄存器读写工具（临时，见 Motor_DM_read.h）
+#endif
 }
 
 /*===|==================== 五、分组组装 ====================|===*/

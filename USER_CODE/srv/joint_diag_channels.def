@@ -1,0 +1,97 @@
+/* 单一通道表：顺序即 VOFA ch0..ch95，修改顺序必须递增协议版本。 */
+JOINT_DIAG_CHANNEL(version, "1") /* 0: 普通模式日志协议版本，固定 3 */
+JOINT_DIAG_CHANNEL(frame, "count") /* 1: 控制帧号，低 24 位 */
+JOINT_DIAG_CHANNEL(control_ms, "ms") /* 2: 本帧起点，相对日志启动 */
+JOINT_DIAG_CHANNEL(control_dt_ms, "ms") /* 3: 相邻控制帧起点间隔 */
+JOINT_DIAG_CHANNEL(execution_ms, "ms") /* 4: 本帧控制与提交耗时，不含 USB 打包 */
+JOINT_DIAG_CHANNEL(p2_control_ms, "ms") /* 5: Pitch2 反馈锁存/控制入口 */
+JOINT_DIAG_CHANNEL(p2_submit_ms, "ms") /* 6: Pitch2 调用驱动提交时间，不是总线实际发出 */
+JOINT_DIAG_CHANNEL(p2_feedback_ms, "ms") /* 7: 控制所用反馈包的 MCU 接收时间 */
+JOINT_DIAG_CHANNEL(p2_feedback_age_ms, "ms") /* 8: Pitch2 控制时反馈包龄 */
+JOINT_DIAG_CHANNEL(p2_feedback_seq, "count") /* 9: Pitch2 反馈序号低 24 位 */
+JOINT_DIAG_CHANNEL(usb_drop, "count") /* 10: USB 忙/未连接时丢弃帧累计，低 24 位 */
+JOINT_DIAG_CHANNEL(flags, "bits") /* 11: 运行状态位，见说明 */
+JOINT_DIAG_CHANNEL(gimbal_state, "enum") /* 12: 云台状态 */
+JOINT_DIAG_CHANNEL(controller_source, "enum") /* 13: RoboControl.Controler */
+JOINT_DIAG_CHANNEL(smooth_start, "1") /* 14: 实际使用的软启动系数 */
+JOINT_DIAG_CHANNEL(p2_trajectory_result, "enum") /* 15: Pitch2 轨迹初始化结果，0 成功 */
+JOINT_DIAG_CHANNEL(p2_target, "rad") /* 16: 本拍上游 Pitch2 目标 */
+JOINT_DIAG_CHANNEL(p2_qref, "rad") /* 17: 位置环实际 Target，轨迹参考 */
+JOINT_DIAG_CHANNEL(p2_vref, "rad/s") /* 18: 轨迹速度前馈 */
+JOINT_DIAG_CHANNEL(p2_aref, "rad/s2") /* 19: 轨迹解析加速度 */
+JOINT_DIAG_CHANNEL(p2_q, "rad") /* 20: 控制使用的关节角度，已减软件零点 */
+JOINT_DIAG_CHANNEL(p2_v, "rad/s") /* 21: 速度环使用的协议速度 */
+JOINT_DIAG_CHANNEL(p2_raw_q, "rad") /* 22: 同包原始多圈角度，未减零点 */
+JOINT_DIAG_CHANNEL(p2_v_est, "rad/s") /* 23: 已有位置差分低通速度，观察用 */
+JOINT_DIAG_CHANNEL(p2_tau_feedback, "N*m") /* 24: 同包反馈力矩 */
+JOINT_DIAG_CHANNEL(p2_q_error, "rad") /* 25: 位置 PID 实际误差，qref-q */
+JOINT_DIAG_CHANNEL(p2_position_output, "rad/s") /* 26: 位置 PID 限幅后输出 */
+JOINT_DIAG_CHANNEL(p2_speed_target, "rad/s") /* 27: 速度 PID 实际 Target，含位置修正及目标滤波 */
+JOINT_DIAG_CHANNEL(p2_speed_error, "rad/s") /* 28: 实际速度 PID 误差 */
+JOINT_DIAG_CHANNEL(p2_p, "N*m") /* 29: 速度比例分量 */
+JOINT_DIAG_CHANNEL(p2_i, "N*m") /* 30: 速度积分分量 */
+JOINT_DIAG_CHANNEL(p2_d, "N*m") /* 31: 速度微分分量 */
+JOINT_DIAG_CHANNEL(p2_f, "N*m") /* 32: 速度 PID 内部 Kf 分量 */
+JOINT_DIAG_CHANNEL(p2_pid_output, "N*m") /* 33: 速度 PID 限幅后输出，未加摩擦 */
+JOINT_DIAG_CHANNEL(p2_friction, "N*m") /* 34: 实际摩擦前馈 */
+JOINT_DIAG_CHANNEL(p2_joint_output, "N*m") /* 35: PID+摩擦，再限幅后的关节输出 */
+JOINT_DIAG_CHANNEL(p2_gravity_model, "N*m") /* 36: 重力模型计算值，关闭时仍可观察 */
+JOINT_DIAG_CHANNEL(p2_gravity_applied, "N*m") /* 37: 本拍实际加到提交指令的重力项 */
+JOINT_DIAG_CHANNEL(p2_command, "N*m") /* 38: 软启动/重力后、驱动前请求 */
+JOINT_DIAG_CHANNEL(p2_driver_output, "N*m") /* 39: 驱动门控/限幅后回写值，不等于电机实际力矩 */
+JOINT_DIAG_CHANNEL(p2_send_status, "code") /* 40: motor_set_value 返回值，0 仅表示软件提交 */
+JOINT_DIAG_CHANNEL(p2_saturation, "bits") /* 41: 限幅/门控位，见说明 */
+JOINT_DIAG_CHANNEL(p2_motor_state, "code") /* 42: 快照中的驱动状态码，DM 的 1 表示使能 */
+JOINT_DIAG_CHANNEL(p2_temperature, "degC") /* 43: 协议温度 */
+JOINT_DIAG_CHANNEL(p2_kp, "N*m/(rad/s)") /* 44: 速度 Kp */
+JOINT_DIAG_CHANNEL(p2_ki, "N*m/rad") /* 45: 速度 Ki，积分时间基准 s */
+JOINT_DIAG_CHANNEL(p2_kpp, "1/s") /* 46: 位置 Kp */
+JOINT_DIAG_CHANNEL(p2_output_limit, "N*m") /* 47: 速度 PID/关节力矩限幅 */
+JOINT_DIAG_CHANNEL(p2_integral_limit, "N*m") /* 48: 速度积分输出限幅 */
+JOINT_DIAG_CHANNEL(p2_vmax, "rad/s") /* 49: 参考轨迹速度上限 */
+JOINT_DIAG_CHANNEL(p2_amax, "rad/s2") /* 50: 参考轨迹加速度上限 */
+JOINT_DIAG_CHANNEL(p2_position_limit, "rad/s") /* 51: 位置输出及总速度目标上限 */
+JOINT_DIAG_CHANNEL(p2_zero, "rad") /* 52: 反馈快照使用的软件零点 */
+JOINT_DIAG_CHANNEL(p2_pid_dt_ms, "ms") /* 53: 本拍速度 PID 实际积分周期 */
+JOINT_DIAG_CHANNEL(p2_control_valid, "bool") /* 54: 本拍 joint_calc 完成，失败时 PID 分量可能是上拍 */
+JOINT_DIAG_CHANNEL(p1_target, "rad") /* 55: 本拍上游 Pitch1 目标 */
+JOINT_DIAG_CHANNEL(p1_q, "rad") /* 56: Pitch1 控制实际使用的关节角度 */
+JOINT_DIAG_CHANNEL(p1_q_error, "rad") /* 57: Pitch1 位置 PID 实际误差 */
+JOINT_DIAG_CHANNEL(p1_v, "rad/s") /* 58: Pitch1 控制使用的速度 */
+JOINT_DIAG_CHANNEL(p1_speed_target, "rad/s") /* 59: Pitch1 速度 PID 实际 Target */
+JOINT_DIAG_CHANNEL(p1_p, "N*m") /* 60: Pitch1 速度比例分量 */
+JOINT_DIAG_CHANNEL(p1_i, "N*m") /* 61: Pitch1 速度积分分量 */
+JOINT_DIAG_CHANNEL(p1_d, "N*m") /* 62: Pitch1 速度微分分量 */
+JOINT_DIAG_CHANNEL(p1_pid_output, "N*m") /* 63: Pitch1 速度 PID 限幅后输出 */
+JOINT_DIAG_CHANNEL(p1_joint_output, "N*m") /* 64: Pitch1 PID+摩擦后输出 */
+JOINT_DIAG_CHANNEL(p1_gravity_model, "N*m") /* 65: Pitch1 重力模型值 */
+JOINT_DIAG_CHANNEL(p1_gravity_applied, "N*m") /* 66: Pitch1 实际应用重力项 */
+JOINT_DIAG_CHANNEL(p1_command, "N*m") /* 67: Pitch1 驱动前请求 */
+JOINT_DIAG_CHANNEL(p1_driver_output, "N*m") /* 68: Pitch1 驱动回写值 */
+JOINT_DIAG_CHANNEL(p1_tau_feedback, "N*m") /* 69: Pitch1 同包反馈力矩 */
+JOINT_DIAG_CHANNEL(p1_feedback_ms, "ms") /* 70: Pitch1 控制所用反馈接收时间 */
+JOINT_DIAG_CHANNEL(p1_feedback_age_ms, "ms") /* 71: Pitch1 控制时反馈包龄 */
+JOINT_DIAG_CHANNEL(p1_feedback_seq, "count") /* 72: Pitch1 反馈序号低 24 位 */
+JOINT_DIAG_CHANNEL(p1_send_status, "code") /* 73: Pitch1 motor_set_value 返回值 */
+JOINT_DIAG_CHANNEL(p1_saturation, "bits") /* 74: Pitch1 限幅/门控位 */
+JOINT_DIAG_CHANNEL(p1_motor_state, "code") /* 75: Pitch1 驱动状态码 */
+JOINT_DIAG_CHANNEL(p1_kp, "N*m/(rad/s)") /* 76: Pitch1 速度 Kp */
+JOINT_DIAG_CHANNEL(p1_ki, "N*m/rad") /* 77: Pitch1 速度 Ki */
+JOINT_DIAG_CHANNEL(p1_kpp, "1/s") /* 78: Pitch1 位置 Kp */
+JOINT_DIAG_CHANNEL(p1_zero, "rad") /* 79: Pitch1 软件零点 */
+JOINT_DIAG_CHANNEL(yaw_q, "rad") /* 80: Yaw 控制使用角度 */
+JOINT_DIAG_CHANNEL(j4_q, "rad") /* 81: J4 控制使用角度 */
+JOINT_DIAG_CHANNEL(j5_q, "rad") /* 82: J5 控制使用角度 */
+JOINT_DIAG_CHANNEL(j6_q, "rad") /* 83: J6 控制使用角度 */
+JOINT_DIAG_CHANNEL(j7_q, "rad") /* 84: J7 控制使用角度 */
+JOINT_DIAG_CHANNEL(p2_friction_veps, "rad/s") /* 85: 摩擦符号过渡宽度 */
+JOINT_DIAG_CHANNEL(p2_friction_fc, "N*m") /* 86: 摩擦 Fc */
+JOINT_DIAG_CHANNEL(p2_friction_fs, "N*m") /* 87: 摩擦 Fs */
+JOINT_DIAG_CHANNEL(p2_friction_fv, "N*m/(rad/s)") /* 88: 摩擦 Fv */
+JOINT_DIAG_CHANNEL(p2_friction_vs, "rad/s") /* 89: 摩擦 Vs */
+JOINT_DIAG_CHANNEL(p2_friction_limit, "N*m") /* 90: 摩擦补偿上限 */
+JOINT_DIAG_CHANNEL(p2_target_filter, "1") /* 91: 速度 PID 目标滤波新样本权重 */
+JOINT_DIAG_CHANNEL(p2_kd, "N*m*s/(rad/s)") /* 92: 速度 Kd */
+JOINT_DIAG_CHANNEL(p2_kf, "N*m/(rad/s)") /* 93: 速度 PID Kf */
+JOINT_DIAG_CHANNEL(p1_target_error, "rad") /* 94: Pitch1 上游目标减实际角度 */
+JOINT_DIAG_CHANNEL(p2_target_error, "rad") /* 95: Pitch2 上游目标减实际角度 */

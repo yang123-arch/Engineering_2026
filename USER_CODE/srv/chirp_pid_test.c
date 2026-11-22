@@ -1,5 +1,6 @@
 //=====================================================================================
-//                  chirp_pid_test[关节测试：扫频 / 匀速往返 / 正弦跟踪 / 闭环扫频]
+//                  chirp_pid_test[关节测试：扫频 / 匀速往返 / 正弦跟踪 /
+//                  闭环扫频]
 //      说明见 chirp_pid_test.h
 //=====================================================================================
 #include "chirp_pid_test.h"
@@ -52,6 +53,9 @@ Motor_Test_StructTypeDef Motor_Test = {
     .Ramp_Passes = 4U,
     .Ramp_Pass_Time = 15.0f,
     .Ramp_Dwell = 0.5f,
+    .Ramp_Stage_Timeout = 30.0f,
+    .Trajectory_V_Max = 1.0f,
+    .Trajectory_A_Max = 1.0f,
 
     .Sine_Amp = 10.0f * DEG_TO_RAD,
     .Sine_Freq = 0.2f,
@@ -64,15 +68,20 @@ Motor_Test_StructTypeDef Motor_Test = {
     .Loop_Settle_Speed = 0.05f,
     .Loop_Settle_Time = 0.25f,
     .Loop_Settle_Timeout = 30.0f,
-    .Loop_Cruise_Tol = 0.05f,
-    .Loop_Lead_Time = 0.5f,
-    .Loop_Cruise_Timeout = 1.0f,
+    .Loop_Cruise_Tol = 0.08f,
+    .Loop_Lead_Time = 0.2f,
+    .Loop_Cruise_Timeout = 2.0f,
 };
 
 /* 闭环扫频：进入匀速段后等多久再开始扫频（让加速段的过渡衰减），以及扫频结束到
    开始减速之间至少留多少余量[s]；扫频至少要覆盖起始频率的几个周期 */
 #define MOTOR_TEST_LOOP_TAIL_S 0.1f
 #define MOTOR_TEST_LOOP_MIN_PERIODS 4.0f
+/* 匀速段准入判断用的速度滤波时间常数[s]。电机速度反馈量化台阶约 0.022 rad/s，
+   Pitch2 在 0.10 rad/s 匀速时实测单拍读数在 -0.25 ~ +0.16 rad/s 之间抖动，
+   直接和 Run_Cruise_Tol 比会让连续合格计数反复清零；
+   滤波只用于准入，控制环仍用原始 Speed。 */
+#define MOTOR_TEST_LOOP_SPEED_FILTER_S 0.1f
 
 /* USB 发送用两块缓冲轮流写：一块交给 USB 发送时，往另一块里攒帧 */
 static uint8_t s_usb_buf[2][MOTOR_TEST_BUF_FRAMES * MOTOR_TEST_FRAME_BYTES];
@@ -130,82 +139,97 @@ static float Motor_Test_Clamp(const Motor_Test_StructTypeDef *t, float a) {
   return a;
 }
 
-static uint8_t Motor_Test_Reference_At_Goal(
-    const Motor_Test_StructTypeDef *t, float goal) {
+static uint8_t Motor_Test_Reference_At_Goal(const Motor_Test_StructTypeDef *t,
+                                            float goal) {
   return isfinite(t->Angle_Set) && isfinite(goal) &&
          fabsf(t->Angle_Set - goal) <= MOTOR_TEST_REFERENCE_EPSILON;
 }
 
-static uint8_t Motor_Test_Endpoint_Stable(
-    const Motor_Test_StructTypeDef *t, float goal, float angle, float speed,
-    float angle_tol, float speed_tol) {
+static uint8_t Motor_Test_Endpoint_Stable(const Motor_Test_StructTypeDef *t,
+                                          float goal, float angle, float speed,
+                                          float angle_tol, float speed_tol) {
   return Motor_Test_Reference_At_Goal(t, goal) && isfinite(angle) &&
          isfinite(speed) && isfinite(angle_tol) && angle_tol >= 0.0f &&
          isfinite(speed_tol) && speed_tol >= 0.0f &&
          fabsf(angle - goal) <= angle_tol && fabsf(speed) <= speed_tol;
 }
 
-/* 以零速起停的梯形/三角形位置轨迹，返回本拍解析速度[rad/s]。
-   端点在容差内时精确赋值供状态机判断；按拍数计时，避免长时间浮点累加漂移。
-   accel 单独传入：闭环扫频用锁存的 Run_Ramp_Accel，往返用实时 Ramp_Accel；
-   重规划条件里带上它，改配置时轨迹会按新的加速度重建而不是沿用旧曲线。 */
-static float Motor_Test_Move(Motor_Test_StructTypeDef *t, float goal,
-                             float speed, float accel) {
+/*
+ * 所有点到点测试运动统一使用 Trajectory_occurs：
+ *   - Angle_Set 是规划器 q_ref；返回值是规划器 v_ref；
+ *   - Safe/Limit 仍由测试状态机分别负责目标和实际保护；
+ *   - 速度/加速度请求不能突破 Trajectory_V_Max/Trajectory_A_Max。
+ * 这样闭环扫频、匀速往返和准备/返回阶段使用同一套离散轨迹。
+ */
+static int Motor_Test_Trajectory_Begin(Motor_Test_StructTypeDef *t,
+                                       float q_initial) {
+  Trajectory_Limits_TypeDef limits;
+  if (t == NULL || !isfinite(q_initial) || !isfinite(t->Limit_Min) ||
+      !isfinite(t->Limit_Max) || !(t->Limit_Max > t->Limit_Min) ||
+      !isfinite(t->Trajectory_V_Max) || !(t->Trajectory_V_Max > 0.0f) ||
+      !isfinite(t->Trajectory_A_Max) || !(t->Trajectory_A_Max > 0.0f) ||
+      q_initial < t->Limit_Min || q_initial > t->Limit_Max)
+    return -1;
+
+  limits.q_min = t->Limit_Min;
+  limits.q_max = t->Limit_Max;
+  limits.v_max = t->Trajectory_V_Max;
+  limits.a_max = t->Trajectory_A_Max;
+  if (Trajectory_Init(&t->Trajectory, &limits, q_initial) < 0)
+    return -1;
+  t->Trajectory_Ready = 1U;
+  t->Trajectory_Error = 0U;
+  return 0;
+}
+
+static int Motor_Test_Trajectory_Move(Motor_Test_StructTypeDef *t, float goal,
+                                      float speed, float accel,
+                                      float *velocity) {
+  if (t == NULL || velocity == NULL || !isfinite(goal) || !isfinite(speed) ||
+      !(speed > 0.0f) || !isfinite(accel) || !(accel > 0.0f) ||
+      !isfinite(t->Safe_Min) || !isfinite(t->Safe_Max) ||
+      !(t->Safe_Max > t->Safe_Min))
+    return -1;
+
+  if (t->Trajectory_Ready == 0U &&
+      Motor_Test_Trajectory_Begin(t, t->Angle_Set) != 0)
+    return -1;
+
+  /* 目标由测试安全区裁剪；规划器的状态区间使用更宽的实际 Limit，
+     允许“使能时反馈在 Safe 外、但仍在 Limit 内”时平滑移入 Safe。 */
   goal = Motor_Test_Clamp(t, goal);
-  /* 初始反馈可在 Safe 外但仍在 Limit 内：只夹目标，不能把整条轨迹瞬间夹回 Safe。 */
-  if (!(accel > 0.0f)) {
-    float last = t->Angle_Set;
-    Acc_Slow(goal, &t->Angle_Set, speed, t->Dt);
-    if (Motor_Test_Reference_At_Goal(t, goal)) {
-      t->Angle_Set = goal;
-      return 0.0f;
-    }
-    return (t->Angle_Set - last) / t->Dt;
-  }
-  if (!t->Motion_Valid || t->Motion_Goal != goal ||
-      t->Motion_Speed != speed || t->Motion_Accel != accel) {
-    t->Motion_Start = t->Angle_Set;
-    t->Motion_Goal = goal;
-    t->Motion_Speed = speed;
-    t->Motion_Accel = accel;
-    t->Motion_Ticks = 0U;
-    t->Motion_Valid = 1U;
-  }
-  float distance = fabsf(goal - t->Motion_Start);
-  if (distance <= MOTOR_TEST_REFERENCE_EPSILON ||
-      Motor_Test_Reference_At_Goal(t, goal)) {
-    t->Angle_Set = goal;
+  t->Trajectory.limits.v_max = fminf(speed, t->Trajectory_V_Max);
+  t->Trajectory.limits.a_max = fminf(accel, t->Trajectory_A_Max);
+  if (!(t->Trajectory.limits.v_max > 0.0f) ||
+      !(t->Trajectory.limits.a_max > 0.0f))
+    return -1;
+
+  Trajectory_Result_EnumTypeDef result =
+      Trajectory_Step(&t->Trajectory, goal, t->Dt);
+  if (result < 0 || !isfinite(t->Trajectory.q_ref) ||
+      !isfinite(t->Trajectory.v_ref))
+    return -1;
+
+  t->Angle_Set = t->Trajectory.q_ref;
+  *velocity = t->Trajectory.v_ref;
+  return 0;
+}
+
+static float Motor_Test_Trajectory_Execute(Motor_Test_StructTypeDef *t,
+                                           float goal, float speed,
+                                           float accel) {
+  float velocity = 0.0f;
+  if (Motor_Test_Trajectory_Move(t, goal, speed, accel, &velocity) != 0) {
+    t->Trajectory_Error = 1U;
     return 0.0f;
   }
-  float a = accel;
-  float ta = fminf(speed / a, sqrtf(distance / a));
-  float peak = a * ta;
-  float duration = distance / peak + ta;
-  float elapsed = (float)(++t->Motion_Ticks) * t->Dt;
-  float direction = (goal > t->Motion_Start) ? 1.0f : -1.0f;
-  float x, v;
-  if (elapsed >= duration) {
-    t->Angle_Set = goal;
-    return 0.0f;
-  } else if (elapsed < ta) {
-    x = 0.5f * a * elapsed * elapsed;
-    v = a * elapsed;
-  } else if (elapsed <= duration - ta) {
-    x = peak * (elapsed - 0.5f * ta);
-    v = peak;
-  } else {
-    float remaining = duration - elapsed;
-    x = distance - 0.5f * a * remaining * remaining;
-    v = a * remaining;
-  }
-  t->Angle_Set = t->Motion_Start + direction * x;
-  return direction * v;
+  return velocity;
 }
 
 static float Motor_Test_Hold_Execute(Motor_Test_StructTypeDef *t,
                                      uint8_t move) {
-  return move ? Motor_Test_Move(t, Motor_Test_Clamp(t, t->Target),
-                               t->Ramp_Speed, t->Ramp_Accel)
+  return move ? Motor_Test_Trajectory_Execute(t, t->Target, t->Ramp_Speed,
+                                              t->Ramp_Accel)
               : 0.0f;
 }
 
@@ -219,6 +243,8 @@ static void Motor_Test_Fault_Stop(Motor_Test_StructTypeDef *t) {
   t->Chirp_Out = 0.0f;
   t->Ctrl_Out = 0.0f;
   t->Command_Out = 0.0f;
+  t->Trajectory_Ready = 0U;
+  t->Trajectory_Error = 0U;
   if (t->Joint != NULL) {
     joint_reset(t->Joint);
     motor_device_t *dev = t->Joint->dev;
@@ -267,8 +293,8 @@ static int Motor_Test_Sweep_Begin(Motor_Test_StructTypeDef *t, float angle) {
 }
 
 static void Motor_Test_Sweep_Execute(Motor_Test_StructTypeDef *t, float angle,
-                                    uint8_t advance, uint8_t move,
-                                    Motor_Test_Command_TypeDef *command) {
+                                     uint8_t advance, uint8_t move,
+                                     Motor_Test_Command_TypeDef *command) {
   if (advance && t->Phase == MOTOR_TEST_HOLD) {
     if (Motor_Test_Sweep_Begin(t, angle) == 0)
       t->Phase = MOTOR_TEST_SWEEP;
@@ -284,8 +310,8 @@ static void Motor_Test_Sweep_Execute(Motor_Test_StructTypeDef *t, float angle,
 
   if (t->Phase == MOTOR_TEST_SWEEP) {
     command->Override_Speed = 1U;
-    command->Speed_Set = MOTOR_TEST_2PI * t->Sweep_Pos_BW *
-                         (t->Sweep_Center - angle);
+    command->Speed_Set =
+        MOTOR_TEST_2PI * t->Sweep_Pos_BW * (t->Sweep_Center - angle);
     command->Torque_Bias = t->Hold_Torque;
   } else {
     command->Velocity_FF = Motor_Test_Hold_Execute(t, move);
@@ -297,16 +323,17 @@ static void Motor_Test_Sweep_Execute(Motor_Test_StructTypeDef *t, float angle,
 
 /* 第 i 档半行程[rad]：受安全区间和每趟时长限制。 */
 static float Motor_Test_Ramp_Half(const Motor_Test_StructTypeDef *t,
-                                 uint8_t i) {
+                                  uint8_t i) {
   float half = 0.5f * (t->Safe_Max - t->Safe_Min);
+  if (t->Ramp_Travel > 0.0f)
+    return fminf(half, 0.5f * t->Ramp_Travel);
   float h = 0.5f * t->Ramp_Speeds[i] * t->Ramp_Pass_Time;
   if (t->Ramp_Accel > 0.0f) {
     float v = t->Ramp_Speeds[i];
     float ta = v / t->Ramp_Accel;
     float duration = t->Ramp_Pass_Time;
-    h = (duration >= 2.0f * ta)
-            ? 0.5f * v * (duration - ta)
-            : 0.125f * t->Ramp_Accel * duration * duration;
+    h = (duration >= 2.0f * ta) ? 0.5f * v * (duration - ta)
+                                : 0.125f * t->Ramp_Accel * duration * duration;
   }
   return (h < half) ? h : half;
 }
@@ -329,24 +356,32 @@ static float Motor_Test_Ramp_Near_End(const Motor_Test_StructTypeDef *t,
  * @brief 参数检查通过后从第 0 档开始；不合法返回 -1
  */
 static int Motor_Test_Ramp_Begin(Motor_Test_StructTypeDef *t, float angle) {
-  if (t->Ramp_Speed_Num == 0U || t->Ramp_Speed_Num > MOTOR_TEST_RAMP_SPEED_MAX ||
-      t->Ramp_Passes == 0U || !(t->Ramp_Pass_Time > 0.0f) ||
-      !isfinite(t->Ramp_Pass_Time) || !(t->Ramp_Speed > 0.0f) ||
-      !isfinite(t->Ramp_Speed) || !isfinite(t->Ramp_Accel) ||
-      t->Ramp_Accel < 0.0f || !isfinite(t->Ramp_Dwell) ||
+  if (t->Ramp_Speed_Num == 0U ||
+      t->Ramp_Speed_Num > MOTOR_TEST_RAMP_SPEED_MAX || t->Ramp_Passes == 0U ||
+      !isfinite(t->Ramp_Stage_Timeout) || !(t->Ramp_Stage_Timeout > 0.0f) ||
+      !isfinite(t->Ramp_Travel) || t->Ramp_Travel < 0.0f ||
+      t->Ramp_Travel > t->Safe_Max - t->Safe_Min ||
+      !(t->Ramp_Pass_Time > 0.0f) || !isfinite(t->Ramp_Pass_Time) ||
+      !(t->Ramp_Speed > 0.0f) || !isfinite(t->Ramp_Speed) ||
+      !isfinite(t->Ramp_Accel) || !(t->Ramp_Accel > 0.0f) ||
+      !isfinite(t->Trajectory_V_Max) || !(t->Trajectory_V_Max > 0.0f) ||
+      !isfinite(t->Trajectory_A_Max) || !(t->Trajectory_A_Max > 0.0f) ||
+      t->Ramp_Speed > t->Trajectory_V_Max ||
+      t->Ramp_Accel > t->Trajectory_A_Max || !isfinite(t->Ramp_Dwell) ||
       t->Ramp_Dwell < 0.0f || !isfinite(t->Settle_Tol) ||
       t->Settle_Tol < 0.0f || !isfinite(t->Settle_Speed) ||
       t->Settle_Speed < 0.0f || !(t->Safe_Max > t->Safe_Min))
     return -1;
   for (uint8_t i = 0; i < t->Ramp_Speed_Num; i++) {
-    if (!(t->Ramp_Speeds[i] > 0.0f) || !isfinite(t->Ramp_Speeds[i]))
+    if (!(t->Ramp_Speeds[i] > 0.0f) || !isfinite(t->Ramp_Speeds[i]) ||
+        t->Ramp_Speeds[i] > t->Trajectory_V_Max)
       return -1;
   }
 
   t->Ramp_Index = 0U;
   t->Ramp_Pass = 0U;
-  t->Ramp_Timer = 0U;
-  t->Motion_Valid = 0U;
+  t->Ramp_Timer = t->Ramp_Stage_Ticks = 0U;
+  t->Trajectory_Ready = 0U;
   t->Ramp_Goal = Motor_Test_Ramp_Near_End(t, 0U, angle);
   t->Ramp_Step = MOTOR_TEST_RAMP_MOVE;
   return 0;
@@ -357,11 +392,10 @@ static int Motor_Test_Ramp_Begin(Motor_Test_StructTypeDef *t, float angle) {
  * @note 参考位置到点只是必要条件；端点还必须满足实际角度、实际速度，
  *       并连续满足 Ramp_Dwell，才允许换向、换档或结束。
  */
-static uint8_t Motor_Test_Ramp_Update(Motor_Test_StructTypeDef *t,
-                                      float angle, float speed) {
-  uint8_t endpoint_stable =
-      Motor_Test_Endpoint_Stable(t, t->Ramp_Goal, angle, speed,
-                                 t->Settle_Tol, t->Settle_Speed);
+static uint8_t Motor_Test_Ramp_Update(Motor_Test_StructTypeDef *t, float angle,
+                                      float speed) {
+  uint8_t endpoint_stable = Motor_Test_Endpoint_Stable(
+      t, t->Ramp_Goal, angle, speed, t->Settle_Tol, t->Settle_Speed);
 
   switch (t->Ramp_Step) {
   case MOTOR_TEST_RAMP_MOVE:
@@ -423,14 +457,22 @@ static uint8_t Motor_Test_Ramp_Update(Motor_Test_StructTypeDef *t,
 }
 
 static void Motor_Test_Ramp_Execute(Motor_Test_StructTypeDef *t, float angle,
-                                   uint8_t advance, uint8_t move,
-                                   Motor_Test_Command_TypeDef *command) {
+                                    uint8_t advance, uint8_t move,
+                                    Motor_Test_Command_TypeDef *command) {
   if (advance && t->Phase == MOTOR_TEST_HOLD) {
     t->Phase = Motor_Test_Ramp_Begin(t, t->Angle_Set) == 0 ? MOTOR_TEST_RAMP
-                                                        : MOTOR_TEST_DONE;
+                                                           : MOTOR_TEST_DONE;
   } else if (advance && t->Phase == MOTOR_TEST_RAMP) {
+    Motor_Test_Ramp_Step_EnumTypeDef previous_step = t->Ramp_Step;
+    float previous_goal = t->Ramp_Goal;
+    t->Ramp_Stage_Ticks++;
     if (Motor_Test_Ramp_Update(t, angle, t->Speed))
       t->Phase = MOTOR_TEST_DONE;
+    if (t->Ramp_Step != previous_step || t->Ramp_Goal != previous_goal)
+      t->Ramp_Stage_Ticks = 0U;
+    if (t->Phase == MOTOR_TEST_RAMP &&
+        (float)t->Ramp_Stage_Ticks * t->Dt > t->Ramp_Stage_Timeout)
+      Motor_Test_Latch_Fault(t, MOTOR_TEST_REASON_PREPARE_TIMEOUT, angle);
   }
 
   if (t->Phase != MOTOR_TEST_RAMP) {
@@ -442,7 +484,7 @@ static void Motor_Test_Ramp_Execute(Motor_Test_StructTypeDef *t, float angle,
                     : t->Ramp_Speed;
   if (move)
     command->Velocity_FF =
-        Motor_Test_Move(t, t->Ramp_Goal, speed, t->Ramp_Accel);
+        Motor_Test_Trajectory_Execute(t, t->Ramp_Goal, speed, t->Ramp_Accel);
   if (t->Ramp_Step == MOTOR_TEST_RAMP_PASS &&
       fabsf(command->Velocity_FF) >= speed * 0.99999f)
     t->V_Ref = copysignf(speed, command->Velocity_FF);
@@ -451,19 +493,20 @@ static void Motor_Test_Ramp_Execute(Motor_Test_StructTypeDef *t, float angle,
 /*===|==================== 正弦位置跟踪 ====================|===*/
 
 static int Motor_Test_Sine_Begin(Motor_Test_StructTypeDef *t) {
-  if (!isfinite(t->Target) || !isfinite(t->Sine_Amp) ||
-      !(t->Sine_Amp > 0.0f) || !isfinite(t->Sine_Freq) ||
-      !(t->Sine_Freq > 0.0f) || t->Sine_Freq * t->Dt >= 0.5f ||
-      t->Sine_Cycles == 0U ||
+  if (!isfinite(t->Target) || !isfinite(t->Sine_Amp) || !(t->Sine_Amp > 0.0f) ||
+      !isfinite(t->Sine_Freq) || !(t->Sine_Freq > 0.0f) ||
+      t->Sine_Freq * t->Dt >= 0.5f || t->Sine_Cycles == 0U ||
       !isfinite(t->Safe_Min) || !isfinite(t->Safe_Max) ||
-      !(t->Safe_Max > t->Safe_Min) ||
-      t->Target - t->Sine_Amp < t->Safe_Min ||
-      t->Target + t->Sine_Amp > t->Safe_Max ||
-      !isfinite(t->Ramp_Speed) || !(t->Ramp_Speed > 0.0f) ||
-      !isfinite(t->Ramp_Accel) || t->Ramp_Accel < 0.0f ||
-      !isfinite(t->Settle_Tol) || t->Settle_Tol < 0.0f ||
-      !isfinite(t->Settle_Speed) || t->Settle_Speed < 0.0f ||
-      !isfinite(t->Settle_Time) || t->Settle_Time < 0.0f)
+      !(t->Safe_Max > t->Safe_Min) || t->Target - t->Sine_Amp < t->Safe_Min ||
+      t->Target + t->Sine_Amp > t->Safe_Max || !isfinite(t->Ramp_Speed) ||
+      !(t->Ramp_Speed > 0.0f) || !isfinite(t->Ramp_Accel) ||
+      !(t->Ramp_Accel > 0.0f) || !isfinite(t->Trajectory_V_Max) ||
+      !(t->Trajectory_V_Max > 0.0f) || !isfinite(t->Trajectory_A_Max) ||
+      !(t->Trajectory_A_Max > 0.0f) || t->Ramp_Speed > t->Trajectory_V_Max ||
+      t->Ramp_Accel > t->Trajectory_A_Max || !isfinite(t->Settle_Tol) ||
+      t->Settle_Tol < 0.0f || !isfinite(t->Settle_Speed) ||
+      t->Settle_Speed < 0.0f || !isfinite(t->Settle_Time) ||
+      t->Settle_Time < 0.0f)
     return -1;
   float omega = MOTOR_TEST_2PI * t->Sine_Freq;
   float duration = (float)t->Sine_Cycles / t->Sine_Freq;
@@ -480,7 +523,7 @@ static int Motor_Test_Sine_Begin(Motor_Test_StructTypeDef *t) {
   t->Sine_Ticks = 0U;
   t->Sine_Running = 0U;
   t->Settle_Cnt = 0U;
-  t->Motion_Valid = 0U;
+  t->Trajectory_Ready = 0U;
   return 0;
 }
 
@@ -488,17 +531,17 @@ static int Motor_Test_Sine_Begin(Motor_Test_StructTypeDef *t) {
 static float Motor_Test_Sine_Update(Motor_Test_StructTypeDef *t, float angle) {
   float first = t->Sine_Center - t->Sine_Amp_Run;
   if (t->Sine_Running == 0U) {
-    float velocity = Motor_Test_Move(t, first, t->Ramp_Speed, t->Ramp_Accel);
+    float velocity =
+        Motor_Test_Trajectory_Execute(t, first, t->Ramp_Speed, t->Ramp_Accel);
     if (Motor_Test_Reference_At_Goal(t, first) &&
         fabsf(angle - first) <= t->Settle_Tol &&
         fabsf(t->Speed) <= t->Settle_Speed)
       t->Settle_Cnt++;
     else
       t->Settle_Cnt = 0U;
-    if (t->Settle_Cnt > 0U &&
-        (float)t->Settle_Cnt * t->Dt >= t->Settle_Time) {
+    if (t->Settle_Cnt > 0U && (float)t->Settle_Cnt * t->Dt >= t->Settle_Time) {
       t->Sine_Running = 1U;
-      t->Motion_Valid = 0U;
+      t->Trajectory_Ready = 0U;
     }
     return velocity;
   }
@@ -507,7 +550,7 @@ static float Motor_Test_Sine_Update(Motor_Test_StructTypeDef *t, float angle) {
   if (elapsed >= t->Sine_Duration) {
     t->Angle_Set = first;
     t->Sine_Running = 0U;
-    t->Motion_Valid = 0U;
+    t->Trajectory_Ready = 0U;
     t->Phase = MOTOR_TEST_DONE;
     return 0.0f;
   }
@@ -517,8 +560,8 @@ static float Motor_Test_Sine_Update(Motor_Test_StructTypeDef *t, float angle) {
 }
 
 static void Motor_Test_Sine_Execute(Motor_Test_StructTypeDef *t, float angle,
-                                   uint8_t advance, uint8_t move,
-                                   Motor_Test_Command_TypeDef *command) {
+                                    uint8_t advance, uint8_t move,
+                                    Motor_Test_Command_TypeDef *command) {
   if (advance && t->Phase == MOTOR_TEST_HOLD) {
     if (Motor_Test_Sine_Begin(t) == 0) {
       t->Phase = MOTOR_TEST_SINE;
@@ -540,8 +583,12 @@ static void Motor_Test_Sine_Execute(Motor_Test_StructTypeDef *t, float angle,
 
 /*===|==================== 闭环扫频 ====================|===*/
 
+volatile uint8_t s_chirp_running =
+    0; /* 供 Chirp_Calculate 读，避免被编译器优化掉。 */
+
 /* 检查参数并算出本轮行程和扫频时长；0=可以开始，-1=参数不合法或匀速段太短。
-   行程 = 加减速段 + 匀速段，匀速段 = 前置等待 + 扫频 + 余量；放不下时缩短扫频。 */
+   行程 = 加减速段 + 匀速段，匀速段 = 前置等待 + 扫频 + 余量；放不下时缩短扫频。
+ */
 static int Motor_Test_Loop_Begin(Motor_Test_StructTypeDef *t) {
   /* 本轮参数先抄成副本，之后整轮只读 Run_*：
      换段时改 Speed/Ramp_Accel/Dwell/F0/F1/Amp 不会和正在走的轨迹打架，
@@ -568,14 +615,20 @@ static int Motor_Test_Loop_Begin(Motor_Test_StructTypeDef *t) {
       t->Loop_Passes == 0U || !isfinite(t->Loop_Track_Guard) ||
       !(t->Loop_Track_Guard > 0.0f) || !isfinite(t->Run_Ramp_Speed) ||
       !(t->Run_Ramp_Speed > 0.0f) || !isfinite(t->Run_Ramp_Accel) ||
-      t->Run_Ramp_Accel < 0.0f || !isfinite(t->Run_Ramp_Dwell) ||
+      !(t->Run_Ramp_Accel > 0.0f) || !isfinite(t->Trajectory_V_Max) ||
+      !(t->Trajectory_V_Max > 0.0f) || !isfinite(t->Trajectory_A_Max) ||
+      !(t->Trajectory_A_Max > 0.0f) ||
+      t->Run_Loop_Speed > t->Trajectory_V_Max ||
+      t->Run_Ramp_Speed > t->Trajectory_V_Max ||
+      t->Run_Ramp_Accel > t->Trajectory_A_Max || !isfinite(t->Run_Ramp_Dwell) ||
       t->Run_Ramp_Dwell < 0.0f || !isfinite(t->Safe_Min) ||
       !isfinite(t->Safe_Max) || !(t->Safe_Max > t->Safe_Min) ||
-      !isfinite(t->Duration) || !(t->Duration > 0.0f) ||
-      !isfinite(t->Run_F0) || !(t->Run_F0 > 0.0f) || !isfinite(t->Run_F1) ||
-      !(t->Run_F1 > 0.0f) ||
-      fmaxf(t->Run_F0, t->Run_F1) * t->Dt >= 0.5f || !isfinite(t->Run_Amp))
+      !isfinite(t->Duration) || !(t->Duration > 0.0f) || !isfinite(t->Run_F0) ||
+      !(t->Run_F0 > 0.0f) || !isfinite(t->Run_F1) || !(t->Run_F1 > 0.0f) ||
+      fmaxf(t->Run_F0, t->Run_F1) * t->Dt >= 0.5f || !isfinite(t->Run_Amp)) {
+    s_chirp_running = 1;
     return -1;
+  }
 
   if (!isfinite(t->Run_Target) || t->Run_Target < t->Safe_Min ||
       t->Run_Target > t->Safe_Max || !isfinite(t->Run_Settle_Tol) ||
@@ -584,9 +637,12 @@ static int Motor_Test_Loop_Begin(Motor_Test_StructTypeDef *t) {
       !(t->Run_Settle_Time > 0.0f) || !isfinite(t->Run_Settle_Timeout) ||
       !(t->Run_Settle_Timeout > t->Run_Settle_Time) ||
       !isfinite(t->Run_Cruise_Tol) || !(t->Run_Cruise_Tol > 0.0f) ||
-      !isfinite(t->Run_Lead_Time) || !(t->Run_Lead_Time > 0.0f) || !isfinite(t->Run_Cruise_Timeout) ||
-      t->Run_Cruise_Timeout < t->Run_Lead_Time)
+      !isfinite(t->Run_Lead_Time) || !(t->Run_Lead_Time > 0.0f) ||
+      !isfinite(t->Run_Cruise_Timeout) ||
+      t->Run_Cruise_Timeout < t->Run_Lead_Time) {
+    s_chirp_running = 2;
     return -1;
+  }
   float v = t->Run_Loop_Speed;
   float accel_dist =
       (t->Run_Ramp_Accel > 0.0f) ? v * v / t->Run_Ramp_Accel : 0.0f;
@@ -595,32 +651,37 @@ static int Motor_Test_Loop_Begin(Motor_Test_StructTypeDef *t) {
   if (t->Loop_Use_Explicit_Range) {
     float low = fminf(t->Loop_Start_Angle, t->Loop_End_Angle);
     float high = fmaxf(t->Loop_Start_Angle, t->Loop_End_Angle);
-    if (!isfinite(low) || !isfinite(high) ||
-        !isfinite(t->Loop_Start_Angle) || !isfinite(t->Loop_End_Angle) ||
-        !(high > low) || low < t->Safe_Min || high > t->Safe_Max ||
-        !isfinite(t->Limit_Min) || !isfinite(t->Limit_Max) ||
-        !(low - t->Run_Track_Guard > t->Limit_Min) ||
-        !(high + t->Run_Track_Guard < t->Limit_Max))
+    if (!isfinite(low) || !isfinite(high) || !isfinite(t->Loop_Start_Angle) ||
+        !isfinite(t->Loop_End_Angle) || !(high > low) || low < t->Safe_Min ||
+        high > t->Safe_Max || !isfinite(t->Limit_Min) ||
+        !isfinite(t->Limit_Max) || !(low - t->Run_Track_Guard > t->Limit_Min) ||
+        !(high + t->Run_Track_Guard < t->Limit_Max)) {
+      s_chirp_running = 3;
       return -1;
+    }
     max_travel = high - low;
   }
-  float chirp_time =
-      fminf(t->Duration, (max_travel - accel_dist) / v - margin);
+  float chirp_time = fminf(t->Duration, (max_travel - accel_dist) / v - margin);
   if (!(chirp_time >=
-        MOTOR_TEST_LOOP_MIN_PERIODS / fminf(t->Run_F0, t->Run_F1)))
+        MOTOR_TEST_LOOP_MIN_PERIODS / fminf(t->Run_F0, t->Run_F1))) {
+    s_chirp_running = 4;
     return -1;
+  }
   if (Chirp_Init(&t->Chirp, t->Run_F0, t->Run_F1, chirp_time, t->Run_Amp,
-                 t->Run_Type) != 0)
+                 t->Run_Type) != 0) {
+    s_chirp_running = 5;
     return -1;
+  }
 
   t->Loop_Chirp_Time = chirp_time;
-  t->Loop_Half = 0.5f * fminf(max_travel, accel_dist + v * (chirp_time + margin));
+  t->Loop_Half =
+      0.5f * fminf(max_travel, accel_dist + v * (chirp_time + margin));
   t->Loop_Chirp_Started = 0U;
   t->Loop_Wait_Ticks = t->Loop_Settle_Ticks = t->Loop_Ready_Ticks = 0U;
   t->Ramp_Pass = 0U;
   t->Ramp_Timer = 0U;
   t->Sat_Count = 0U;
-  t->Motion_Valid = 0U;
+  t->Trajectory_Ready = 0U;
   float c = Motor_Test_Ramp_Center(t);
   t->Run_Loop_Start = (t->Angle_Set >= c) ? c + t->Loop_Half : c - t->Loop_Half;
   t->Run_Loop_End = (t->Angle_Set >= c) ? c - t->Loop_Half : c + t->Loop_Half;
@@ -628,8 +689,9 @@ static int Motor_Test_Loop_Begin(Motor_Test_StructTypeDef *t) {
     t->Run_Loop_Start = t->Loop_Start_Angle;
     t->Run_Loop_End = t->Loop_End_Angle;
   }
-  t->Loop_Constant_Time = fabsf(t->Run_Loop_End - t->Run_Loop_Start) / v -
-                         ((t->Run_Ramp_Accel > 0.0f) ? v / t->Run_Ramp_Accel : 0.0f);
+  t->Loop_Constant_Time =
+      fabsf(t->Run_Loop_End - t->Run_Loop_Start) / v -
+      ((t->Run_Ramp_Accel > 0.0f) ? v / t->Run_Ramp_Accel : 0.0f);
   t->Ramp_Goal = t->Run_Loop_Start;
   t->Ramp_Step = MOTOR_TEST_RAMP_MOVE;
   return 0;
@@ -637,10 +699,10 @@ static int Motor_Test_Loop_Begin(Motor_Test_StructTypeDef *t) {
 
 /* 子阶段切换；参考到点后还须实际位置/速度连续停稳。
    返回 1 表示全部趟数结束，且实际回到本轮锁存 Target。 */
-static uint8_t Motor_Test_Loop_Update(Motor_Test_StructTypeDef *t, float angle) {
-  uint8_t endpoint_stable =
-      Motor_Test_Endpoint_Stable(t, t->Ramp_Goal, angle, t->Speed,
-                                 t->Run_Settle_Tol, t->Run_Settle_Speed);
+static uint8_t Motor_Test_Loop_Update(Motor_Test_StructTypeDef *t,
+                                      float angle) {
+  uint8_t endpoint_stable = Motor_Test_Endpoint_Stable(
+      t, t->Ramp_Goal, angle, t->Speed, t->Run_Settle_Tol, t->Run_Settle_Speed);
   if (t->Ramp_Step != MOTOR_TEST_RAMP_PASS) {
     t->Loop_Wait_Ticks++;
     if ((float)t->Loop_Wait_Ticks * t->Dt > t->Run_Settle_Timeout) {
@@ -671,7 +733,8 @@ static uint8_t Motor_Test_Loop_Update(Motor_Test_StructTypeDef *t, float angle) 
     t->Ramp_Timer = 0U;
     t->Loop_Wait_Ticks = t->Loop_Settle_Ticks = t->Loop_Ready_Ticks = 0U;
     if (t->Ramp_Pass < t->Run_Loop_Passes) {
-      t->Ramp_Goal = (t->Ramp_Pass % 2U == 0U) ? t->Run_Loop_End : t->Run_Loop_Start;
+      t->Ramp_Goal =
+          (t->Ramp_Pass % 2U == 0U) ? t->Run_Loop_End : t->Run_Loop_Start;
       t->Loop_Chirp_Started = 0U;
       t->Ramp_Step = MOTOR_TEST_RAMP_PASS;
     } else {
@@ -701,8 +764,8 @@ static uint8_t Motor_Test_Loop_Update(Motor_Test_StructTypeDef *t, float angle) 
 }
 
 static void Motor_Test_Loop_Execute(Motor_Test_StructTypeDef *t, float angle,
-                                   uint8_t advance, uint8_t move,
-                                   Motor_Test_Command_TypeDef *command) {
+                                    uint8_t advance, uint8_t move,
+                                    Motor_Test_Command_TypeDef *command) {
   if (advance && t->Phase == MOTOR_TEST_HOLD) {
     if (Motor_Test_Loop_Begin(t) == 0)
       t->Phase = MOTOR_TEST_LOOP;
@@ -721,8 +784,8 @@ static void Motor_Test_Loop_Execute(Motor_Test_StructTypeDef *t, float angle,
   if (t->Phase != MOTOR_TEST_LOOP) {
     if (t->Phase == MOTOR_TEST_DONE) {
       if (move)
-        command->Velocity_FF = Motor_Test_Move(t, t->Run_Target,
-                                              t->Run_Ramp_Speed, t->Run_Ramp_Accel);
+        command->Velocity_FF = Motor_Test_Trajectory_Execute(
+            t, t->Run_Target, t->Run_Ramp_Speed, t->Run_Ramp_Accel);
     } else if (t->Phase != MOTOR_TEST_FAULT) {
       command->Velocity_FF = Motor_Test_Hold_Execute(t, move);
     }
@@ -731,8 +794,8 @@ static void Motor_Test_Loop_Execute(Motor_Test_StructTypeDef *t, float angle,
   float speed = t->Ramp_Step == MOTOR_TEST_RAMP_PASS ? t->Run_Loop_Speed
                                                      : t->Run_Ramp_Speed;
   if (move)
-    command->Velocity_FF =
-        Motor_Test_Move(t, t->Ramp_Goal, speed, t->Run_Ramp_Accel);
+    command->Velocity_FF = Motor_Test_Trajectory_Execute(t, t->Ramp_Goal, speed,
+                                                         t->Run_Ramp_Accel);
 
   /* 匀速段：记参考速度；等过渡衰减后开始本趟唯一一次扫频 */
   if (t->Ramp_Step == MOTOR_TEST_RAMP_PASS &&
@@ -740,7 +803,7 @@ static void Motor_Test_Loop_Execute(Motor_Test_StructTypeDef *t, float angle,
     t->V_Ref = copysignf(t->Run_Loop_Speed, command->Velocity_FF);
     t->Ramp_Timer++;
     if (!t->Loop_Chirp_Started) {
-      if (fabsf(t->Speed - t->V_Ref) <= t->Run_Cruise_Tol &&
+      if (fabsf(t->Speed_Filt - t->V_Ref) <= t->Run_Cruise_Tol &&
           fabsf(t->Angle_Set - angle) <= t->Run_Settle_Tol)
         t->Loop_Ready_Ticks++;
       else
@@ -774,8 +837,8 @@ static void Motor_Test_Loop_Execute(Motor_Test_StructTypeDef *t, float angle,
 /*===|==================== 对外接口 ====================|===*/
 
 int Motor_Test_Init(Motor_Test_StructTypeDef *t, joint_t *joint, float dt) {
-  if (t == NULL || joint == NULL || joint->dev == NULL ||
-      !(dt > 0.0f) || !isfinite(dt))
+  if (t == NULL || joint == NULL || joint->dev == NULL || !(dt > 0.0f) ||
+      !isfinite(dt))
     return -1;
 
   t->Joint = joint;
@@ -788,6 +851,13 @@ int Motor_Test_Init(Motor_Test_StructTypeDef *t, joint_t *joint, float dt) {
   t->Ctrl_Out = 0.0f;
   t->Total_Out = 0.0f;
   t->Speed = 0.0f;
+  t->Speed_Filt = 0.0f;
+  t->Log_Time_Cycles = 0U;
+  t->Log_Last_Cycle = 0U;
+  t->Log_Clock_Started = 0U;
+  t->Log_Control_Time = t->Log_Submit_Time = t->Log_Feedback_Time = 0.0f;
+  t->Log_Feedback_Torque = t->Log_Feedback_Angle = 0.0f;
+  t->Log_Feedback_Count = t->Log_Saturation = 0U;
   t->V_Ref = 0.0f;
   t->Run_Last = 0U;
   t->Req_Last = 0U;
@@ -797,10 +867,16 @@ int Motor_Test_Init(Motor_Test_StructTypeDef *t, joint_t *joint, float dt) {
   t->Ramp_Index = 0U;
   t->Ramp_Pass = 0U;
   t->Ramp_Goal = 0.0f;
-  t->Ramp_Timer = 0U;
-  t->Motion_Valid = 0U;
-  t->Motion_Ticks = 0U;
-  t->Motion_Accel = 0.0f;
+  t->Ramp_Timer = t->Ramp_Stage_Ticks = 0U;
+  t->Trajectory_Ready = 0U;
+  t->Trajectory_Error = 0U;
+  if (!(t->Trajectory_V_Max > 0.0f) || !isfinite(t->Trajectory_V_Max))
+    t->Trajectory_V_Max = 1.0f;
+  if (!(t->Trajectory_A_Max > 0.0f) || !isfinite(t->Trajectory_A_Max))
+    t->Trajectory_A_Max = 1.0f;
+  if (!(t->Ramp_Stage_Timeout > 0.0f) || !isfinite(t->Ramp_Stage_Timeout))
+    t->Ramp_Stage_Timeout = 30.0f;
+  t->Trajectory = (Trajectory_StructTypeDef){0};
   t->Sine_Center = 0.0f;
   t->Sine_Amp_Run = 0.0f;
   t->Sine_Omega = 0.0f;
@@ -823,7 +899,8 @@ int Motor_Test_Init(Motor_Test_StructTypeDef *t, joint_t *joint, float dt) {
   t->Run_Loop_Start = t->Run_Loop_End = t->Run_Target = 0.0f;
   t->Run_Track_Guard = 0.0f;
   t->Run_Settle_Tol = t->Run_Settle_Speed = t->Run_Settle_Time = 0.0f;
-  t->Run_Settle_Timeout = t->Run_Cruise_Tol = t->Run_Lead_Time = t->Run_Cruise_Timeout = 0.0f;
+  t->Run_Settle_Timeout = t->Run_Cruise_Tol = t->Run_Lead_Time =
+      t->Run_Cruise_Timeout = 0.0f;
   t->Run_Loop_Passes = 0U;
   t->Sat_Count = 0U;
   t->Block_Reason = 0U;
@@ -838,28 +915,32 @@ int Motor_Test_Init(Motor_Test_StructTypeDef *t, joint_t *joint, float dt) {
   return 0;
 }
 
-int Motor_Test_Sweep_Init(Motor_Test_StructTypeDef *t, joint_t *joint, float dt) {
+int Motor_Test_Sweep_Init(Motor_Test_StructTypeDef *t, joint_t *joint,
+                          float dt) {
   if (Motor_Test_Init(t, joint, dt) != 0)
     return -1;
   t->Test = MOTOR_TEST_TYPE_SWEEP;
   return 0;
 }
 
-int Motor_Test_Ramp_Init(Motor_Test_StructTypeDef *t, joint_t *joint, float dt) {
+int Motor_Test_Ramp_Init(Motor_Test_StructTypeDef *t, joint_t *joint,
+                         float dt) {
   if (Motor_Test_Init(t, joint, dt) != 0)
     return -1;
   t->Test = MOTOR_TEST_TYPE_RAMP;
   return 0;
 }
 
-int Motor_Test_Sine_Init(Motor_Test_StructTypeDef *t, joint_t *joint, float dt) {
+int Motor_Test_Sine_Init(Motor_Test_StructTypeDef *t, joint_t *joint,
+                         float dt) {
   if (Motor_Test_Init(t, joint, dt) != 0)
     return -1;
   t->Test = MOTOR_TEST_TYPE_SINE;
   return 0;
 }
 
-int Motor_Test_Loop_Init(Motor_Test_StructTypeDef *t, joint_t *joint, float dt) {
+int Motor_Test_Loop_Init(Motor_Test_StructTypeDef *t, joint_t *joint,
+                         float dt) {
   if (Motor_Test_Init(t, joint, dt) != 0)
     return -1;
   t->Test = MOTOR_TEST_TYPE_LOOP;
@@ -883,7 +964,8 @@ static uint8_t Motor_Test_Update_State(Motor_Test_StructTypeDef *t, float angle,
   joint_t *j = t->Joint;
   if (start != 0U) {
     t->Angle_Set = angle;
-    t->Motion_Valid = 0U;
+    t->Trajectory_Ready = 0U;
+    t->Trajectory_Error = 0U;
     if (run != 0U && t->Target_From_Enable != 0U)
       t->Target = Motor_Test_Clamp(t, angle);
     j->position_pid.I_Output = 0;
@@ -911,7 +993,8 @@ static uint8_t Motor_Test_Update_State(Motor_Test_StructTypeDef *t, float angle,
       t->Phase = MOTOR_TEST_HOLD;
       t->Fault_Reason = 0U;
       t->Angle_Set = angle;
-      t->Motion_Valid = 0U;
+      t->Trajectory_Ready = 0U;
+      t->Trajectory_Error = 0U;
     }
   } else if (start != 0U || req == 0U) {
     /* 没在控制、刚开始控制、或没请求测试：位置保持，到位计时重来 */
@@ -929,9 +1012,10 @@ static uint8_t Motor_Test_Update_State(Motor_Test_StructTypeDef *t, float angle,
   return advance;
 }
 
-static void Motor_Test_Control_And_Send(Motor_Test_StructTypeDef *t, float angle,
-                                        uint8_t run,
-                                        const Motor_Test_Command_TypeDef *command) {
+static void
+Motor_Test_Control_And_Send(Motor_Test_StructTypeDef *t, float angle,
+                            uint8_t run,
+                            const Motor_Test_Command_TypeDef *command) {
   joint_t *j = t->Joint;
   motor_device_t *dev = j->dev;
   if (t->Phase == MOTOR_TEST_FAULT) {
@@ -980,6 +1064,11 @@ static void Motor_Test_Control_And_Send(Motor_Test_StructTypeDef *t, float angle
     t->Ctrl_Out = 0.0f;
     t->Command_Out = 0.0f;
   }
+  /* 提交时刻只用于观测；不等价于软件队列出队或 CAN 实际发送时刻。 */
+  uint32_t submit_cycle = DWT->CYCCNT;
+  t->Log_Submit_Time = t->Log_Control_Time +
+                       (float)(uint32_t)(submit_cycle - t->Log_Last_Cycle) /
+                           (float)SystemCoreClock;
   t->Send_Status = motor_set_value(dev, t->Command_Out);
   t->Total_Out = dev->output;
 
@@ -1001,9 +1090,58 @@ static void Motor_Test_Control_And_Send(Motor_Test_StructTypeDef *t, float angle
     t->Block_Reason |= MOTOR_TEST_REASON_ZERO_PID_LIMIT;
 
   /*===| USB 记录 |===*/
-  float first_ch = t->Test == MOTOR_TEST_TYPE_SINE ? t->Angle_Set : t->Chirp_Out;
-  float ch[MOTOR_TEST_CH] = {first_ch, t->Ctrl_Out, t->Total_Out, t->Speed,
-                             angle,        t->V_Ref,    (float)t->Frame};
+  float first_ch =
+      t->Test == MOTOR_TEST_TYPE_SINE ? t->Angle_Set : t->Chirp_Out;
+  t->Log_Saturation = 0U;
+  float limit = fabsf(j->speed_pid.Output_Max);
+  if (limit > 0.0f && fabsf(j->speed_pid.Output) >= .999f * limit)
+    t->Log_Saturation |= 1U;
+  if (limit > 0.0f && fabsf(j->output) >= .999f * limit)
+    t->Log_Saturation |= 2U;
+  if (fabsf(t->Command_Out - t->Total_Out) > 1.0e-4f)
+    t->Log_Saturation |= 4U;
+  if (j->speed_pid.I_Output_Max > 0.0f &&
+      fabsf(j->speed_pid.I_Output) >= .999f * j->speed_pid.I_Output_Max)
+    t->Log_Saturation |= 8U;
+  if (j->position_pid.Output_Max > 0.0f &&
+      fabsf(j->position_pid.Output) >= .999f * j->position_pid.Output_Max)
+    t->Log_Saturation |= 16U;
+  float ch[MOTOR_TEST_CH] = {
+    first_ch,
+    t->Ctrl_Out,
+    t->Total_Out,
+    t->Speed,
+    angle,
+    t->V_Ref,
+    (float)(t->Frame & 0xFFFFFFU)
+#if MOTOR_TEST_LOG_VERSION == 2U
+        ,
+    2.0f,
+    (float)t->Test,
+    (float)t->Phase,
+    (float)t->Ramp_Step,
+    (float)t->Ramp_Index,
+    t->Log_Control_Time,
+    t->Log_Submit_Time,
+    t->Log_Feedback_Time,
+    (float)(t->Log_Feedback_Count & 0xFFFFFFU),
+    t->Log_Feedback_Torque,
+    t->Angle_Set,
+    command->Velocity_FF,
+    t->Trajectory_Ready && t->Test != MOTOR_TEST_TYPE_SINE ? t->Trajectory.a_ref
+                                                           : 0.0f,
+    j->speed_pid.I_Output,
+    (float)t->Log_Saturation,
+    (float)t->Block_Reason,
+    j->speed_pid.Kp,
+    j->speed_pid.Ki,
+    j->position_pid.Kp,
+    j->speed_pid.Output_Max,
+    j->speed_pid.I_Output_Max,
+    (float)(t->Drop & 0xFFFFFFU),
+    t->Log_Feedback_Angle
+#endif
+  };
   Motor_Test_Send(t, ch);
   t->Frame++;
 }
@@ -1016,11 +1154,39 @@ void Motor_Test_Step(Motor_Test_StructTypeDef *t, uint8_t req) {
 
   joint_t *j = t->Joint;
   motor_device_t *dev = j->dev;
-  /* 控制和 USB 使用同一份反馈快照。 */
-  float angle = j->position_fb != NULL ? *j->position_fb : dev->data.Total_Angle_Rad;
+  /* 同包 q/v/torque/序号/RX 周期一致快照；临界区内不计算控制或发送 USB。 */
+  uint32_t primask = __get_PRIMASK();
+  __disable_irq();
+  uint32_t control_cycle = DWT->CYCCNT;
+  float angle =
+      j->position_fb != NULL ? *j->position_fb : dev->data.Total_Angle_Rad;
   t->Speed = dev->data.Velocity_RadS;
+  t->Log_Feedback_Torque = dev->data.Torque;
+  t->Log_Feedback_Angle = dev->data.Total_Angle_Rad;
+  t->Log_Feedback_Count = dev->feedback_count;
+  uint32_t feedback_cycle = dev->feedback_cycle;
+  if (primask == 0U)
+    __enable_irq();
+  if (t->Log_Clock_Started)
+    t->Log_Time_Cycles += (uint32_t)(control_cycle - t->Log_Last_Cycle);
+  t->Log_Last_Cycle = control_cycle;
+  t->Log_Clock_Started = 1U;
+  t->Log_Control_Time =
+      (float)((double)t->Log_Time_Cycles / (double)SystemCoreClock);
+  t->Log_Feedback_Time =
+      t->Log_Control_Time - (float)(uint32_t)(control_cycle - feedback_cycle) /
+                                (float)SystemCoreClock;
   uint8_t run = dev->enabled != 0U && t->Control_Enabled != 0U;
   uint8_t start = run == 0U || t->Run_Last == 0U;
+  /* 准入判断用的速度滤波：每拍更新，未使能/刚开始时直接跟随原始值。
+     非有限反馈不推进滤波器（会由 INVALID_SPEED 走 FAULT）。 */
+  if (isfinite(t->Speed)) {
+    if (start || !isfinite(t->Speed_Filt))
+      t->Speed_Filt = t->Speed;
+    else
+      t->Speed_Filt += (t->Dt / (MOTOR_TEST_LOOP_SPEED_FILTER_S + t->Dt)) *
+                       (t->Speed - t->Speed_Filt);
+  }
   uint8_t advance = Motor_Test_Update_State(t, angle, req, run, start);
 
   Motor_Test_Command_TypeDef command = {0};
@@ -1045,6 +1211,8 @@ void Motor_Test_Step(Motor_Test_StructTypeDef *t, uint8_t req) {
       break;
     }
   }
+  if (t->Trajectory_Error != 0U && t->Phase != MOTOR_TEST_FAULT)
+    Motor_Test_Latch_Fault(t, MOTOR_TEST_REASON_TRAJECTORY, angle);
   if (t->Phase != MOTOR_TEST_SINE)
     t->Sine_Running = 0U;
   Motor_Test_Control_And_Send(t, angle, run, &command);
@@ -1071,7 +1239,8 @@ __attribute__((weak)) uint8_t Motor_Test_Prepare(void) { return 0U; }
 uint8_t Motor_Test_Prepare(void) { return 0U; }
 #endif
 
-int Motor_Test_Rig_Init(Motor_Test_Rig_TypeDef *r, Motor_Test_StructTypeDef *test,
+int Motor_Test_Rig_Init(Motor_Test_Rig_TypeDef *r,
+                        Motor_Test_StructTypeDef *test,
                         const Motor_Test_Slot_TypeDef *slots, uint8_t count,
                         float dt) {
   if (r == NULL || test == NULL || slots == NULL || count == 0U ||
@@ -1110,7 +1279,8 @@ static uint16_t Motor_Test_Rig_Cycles(float seconds, float dt) {
 
 /* 逐槽健康检查：反馈新鲜度、使能、角度/速度有限，加应用给的额外检查。
    返回原因位，同时更新槽位状态。 */
-static uint32_t Motor_Test_Rig_Slot_Health(Motor_Test_Rig_TypeDef *r, uint8_t i) {
+static uint32_t Motor_Test_Rig_Slot_Health(Motor_Test_Rig_TypeDef *r,
+                                           uint8_t i) {
   const Motor_Test_Slot_TypeDef *s = &r->Slots[i];
   Motor_Test_Slot_State_TypeDef *st = &r->Slot[i];
   motor_device_t *dev = s->Joint->dev;
@@ -1205,20 +1375,23 @@ uint8_t Motor_Test_Rig_Step(Motor_Test_Rig_TypeDef *r, uint8_t enabled,
     uint8_t moving =
         ((is_dut == 0U && isfinite(s->Goal) && st->Hold != s->Goal) ||
          (is_dut != 0U && r->Test->Phase == MOTOR_TEST_HOLD &&
-          r->Request_Started == 0U && r->Test->Angle_Set != st->Hold)) ? 1U : 0U;
-    /* 被测关节只在准备阶段（HOLD 且尚未放行）做就位判定：一旦开跑，
-       它本来就要离开保持点，再判就位等于每轮必判失败。 */
-    uint8_t pose_check =
-        (is_dut == 0U || (r->Test->Phase == MOTOR_TEST_HOLD &&
-                          r->Request_Started == 0U))
+          r->Request_Started == 0U && r->Test->Angle_Set != st->Hold))
             ? 1U
             : 0U;
+    /* 被测关节只在准备阶段（HOLD 且尚未放行）做就位判定：一旦开跑，
+       它本来就要离开保持点，再判就位等于每轮必判失败。 */
+    uint8_t pose_check = (is_dut == 0U || (r->Test->Phase == MOTOR_TEST_HOLD &&
+                                           r->Request_Started == 0U))
+                             ? 1U
+                             : 0U;
     uint8_t position_bad =
-        (pose_check != 0U && (!isfinite(angle) || fabsf(st->Hold - angle) > pos_tol))
+        (pose_check != 0U &&
+         (!isfinite(angle) || fabsf(st->Hold - angle) > pos_tol))
             ? 1U
             : 0U;
     uint8_t speed_bad =
-        (pose_check != 0U && (!isfinite(speed) || fabsf(speed) > spd_tol)) ? 1U : 0U;
+        (pose_check != 0U && (!isfinite(speed) || fabsf(speed) > spd_tol)) ? 1U
+                                                                           : 0U;
     if (moving)
       reason |= MOTOR_TEST_SLOT_TARGET_MOVING;
     if (position_bad)
@@ -1241,7 +1414,8 @@ uint8_t Motor_Test_Rig_Step(Motor_Test_Rig_TypeDef *r, uint8_t enabled,
       st->Speed_Violation = 0U;
     }
     uint8_t position_blocked =
-        (position_bad && st->Position_Violation >= r->Debounce_Cycles) ? 1U : 0U;
+        (position_bad && st->Position_Violation >= r->Debounce_Cycles) ? 1U
+                                                                       : 0U;
     uint8_t speed_blocked =
         (speed_bad && st->Speed_Violation >= r->Debounce_Cycles) ? 1U : 0U;
     if (gate != 0U && position_blocked)

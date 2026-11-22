@@ -1,5 +1,4 @@
 #include "joint_calc.h"
-#include "arm_math.h"
 #include <math.h>
 
 void joint_init_position(joint_t *j, float kp, float ki, float kd, float kf,
@@ -12,21 +11,13 @@ void joint_init_speed(joint_t *j, float kp, float ki, float kd, float kf,
   PID_Init(&j->speed_pid, kp, ki, kd, kf, i_max, out_max);
 }
 
-static uint8_t friction_valid(const joint_friction_params_t *p) {
-  return p != NULL && isfinite(p->Fc_Nm) && isfinite(p->Fs_Nm) &&
-         isfinite(p->Vs_RadS) && isfinite(p->Fv_NmPerRadS) &&
-         isfinite(p->Veps_RadS) && isfinite(p->Max_Nm) &&
-         p->Fc_Nm >= 0.0f && p->Fs_Nm >= p->Fc_Nm &&
-         p->Vs_RadS > 0.0f && p->Fv_NmPerRadS >= 0.0f &&
-         p->Veps_RadS > 0.0f && p->Max_Nm > 0.0f;
-}
-
 int joint_init_friction(joint_t *j, const joint_friction_params_t *params) {
   if (j == NULL)
     return -1;
   j->friction_enabled = 0U;
   j->friction_output = 0.0f;
-  if (j->dev == NULL || j->dev->output_is_torque_nm == 0U || !friction_valid(params))
+  if (j->dev == NULL || j->dev->output_is_torque_nm == 0U ||
+      !Stribeck_Params_Valid(params))
     return -1;
   j->friction = *params;
   j->friction_enabled = 1U;
@@ -34,22 +25,9 @@ int joint_init_friction(joint_t *j, const joint_friction_params_t *params) {
 }
 
 float joint_friction_feedforward(const joint_t *j, float velocity_ref_rad_s) {
-  if (j == NULL || j->friction_enabled == 0U ||
-      !isfinite(velocity_ref_rad_s) || !friction_valid(&j->friction))
+  if (j == NULL || j->friction_enabled == 0U)
     return 0.0f;
-  const joint_friction_params_t *p = &j->friction;
-  float v = fabsf(velocity_ref_rad_s);
-  float ratio = v / p->Vs_RadS;
-  /* 限制指数输入，避免极端速度下的平方溢出影响 CMSIS 的快速近似。 */
-  float exponent = -fminf(ratio * ratio, 80.0f);
-  float decay;
-  arm_vexp_f32(&exponent, &decay, 1U);
-  float coefficients[3] = {p->Fc_Nm, p->Fs_Nm - p->Fc_Nm, p->Fv_NmPerRadS};
-  float blend = fminf(v / p->Veps_RadS, 1.0f);
-  float basis[3] = {blend, decay * blend, v};
-  float magnitude;
-  arm_dot_prod_f32(coefficients, basis, 3U, &magnitude);
-  return copysignf(fminf(magnitude, p->Max_Nm), velocity_ref_rad_s);
+  return Stribeck_Calculate(&j->friction, velocity_ref_rad_s);
 }
 
 int joint_init_trajectory(joint_t *j, const Trajectory_Limits_TypeDef *limits,
@@ -64,8 +42,7 @@ int joint_init_trajectory(joint_t *j, const Trajectory_Limits_TypeDef *limits,
   j->trajectory_acceleration_ref = 0.0f;
 
   if (limits == NULL || !isfinite(q_initial) || !isfinite(dt_s) ||
-      !(dt_s > 0.0f) ||
-      Trajectory_Init(&j->trajectory, limits, q_initial) < 0)
+      !(dt_s > 0.0f) || Trajectory_Init(&j->trajectory, limits, q_initial) < 0)
     return -1;
 
   j->trajectory_dt_s = dt_s;
@@ -132,7 +109,8 @@ float joint_calc_speed(joint_t *j, float speed_ref_rad_s,
   }
   j->friction_output = joint_friction_feedforward(j, j->speed_pid.Target);
   float limit = fabsf(j->speed_pid.Output_Max);
-  j->output = fmaxf(-limit, fminf(limit, j->speed_pid.Output + j->friction_output));
+  j->output =
+      fmaxf(-limit, fminf(limit, j->speed_pid.Output + j->friction_output));
   return j->output;
 }
 
@@ -143,10 +121,31 @@ float joint_calc(joint_t *j, float target) {
 float joint_calc_enabled(joint_t *j, float target, uint8_t control_enabled) {
   if (j == NULL || j->dev == NULL)
     return 0.0f;
+  j->control_valid = 0U;
+  /* CAN ISR 可能在两次成员读取间更新反馈，先锁存再计算。 */
   const motor_data_t *data = &j->dev->data;
+  joint_feedback_t *fb = &j->feedback;
+  uint32_t primask = __get_PRIMASK();
+  __disable_irq();
+  fb->control_cycle = DWT->CYCCNT;
+  fb->position = j->position_fb != NULL ? *j->position_fb : data->Total_Angle_Rad;
+  fb->velocity = data->Velocity_RadS;
+  fb->torque = data->Torque;
+  fb->raw_position = data->Raw_Total_Angle_Rad;
+  fb->estimated_velocity = data->Estimated_Velocity_RadS;
+  fb->zero_offset = data->Zero_Offset_Rad;
+  fb->feedback_cycle = j->dev->feedback_cycle;
+  fb->feedback_count = j->dev->feedback_count;
+  fb->online = data->If_Online;
+  fb->error = data->Error;
+  fb->temperature = data->Temperature;
+  fb->initialized = data->Position_Initialized;
+  fb->enabled = j->dev->enabled;
+  if (primask == 0U)
+    __enable_irq();
   float speed_set = target;
   if (j->mode == JOINT_MODE_CASCADE) {
-    float position = j->position_fb != NULL ? *j->position_fb : data->Total_Angle_Rad;
+    float position = fb->position;
     if (!isfinite(target) || !isfinite(position)) {
       joint_reset(j);
       return 0.0f;
@@ -158,8 +157,8 @@ float joint_calc_enabled(joint_t *j, float target, uint8_t control_enabled) {
         return 0.0f;
       }
       /* 轨迹 q_ref 进位置环，解析 v_ref 作为速度环的同单位前馈。 */
-      PID_Position_Calculate(&j->position_pid,
-                             j->trajectory_position_ref, position);
+      PID_Position_Calculate(&j->position_pid, j->trajectory_position_ref,
+                             position);
       speed_set = j->position_pid.Output + j->trajectory_velocity_ff;
 
       /* 轨迹速度和位置反馈共同构成速度目标，仍受位置环速度上限约束。 */
@@ -174,5 +173,7 @@ float joint_calc_enabled(joint_t *j, float target, uint8_t control_enabled) {
       speed_set = j->position_pid.Output;
     }
   }
-  return joint_calc_speed(j, speed_set, data->Velocity_RadS, control_enabled);
+  float result = joint_calc_speed(j, speed_set, fb->velocity, control_enabled);
+  j->control_valid = isfinite(speed_set) && isfinite(fb->velocity);
+  return result;
 }

@@ -4,7 +4,7 @@
 //      协议特征：一条报文只控制一个电机
 //        转矩电流 : 0xA1 + 电流值（4、5 字节，小端）
 //        使能     : 0x88      失能 : 0x80
-//        清故障   : 0x9B      设零 : 0x19
+//        清故障   : 0x9B      设零使用软件偏移，不发送硬件 0x19 指令
 //        读状态2  : 0x9C      反馈帧头 : 0xA1
 //
 //      控制方式（单通道）：set_value 直接发包，不参与提交管理器
@@ -50,6 +50,7 @@ int Motor_LINGKONG_Register(void);
 void Motor_LK_CMD_Enable(FDCAN_HandleTypeDef *hfdcan, uint16_t CAN_ID);
 void Motor_LK_CMD_Disable(FDCAN_HandleTypeDef *hfdcan, uint16_t CAN_ID);
 void Motor_LK_CMD_ClearErr(FDCAN_HandleTypeDef *hfdcan, uint16_t CAN_ID);
+/* 兼容入口：查找已注册设备并修改软件零点；推荐 motor_set_zero(dev)。 */
 void Motor_LK_CMD_SetZero(FDCAN_HandleTypeDef *hfdcan, uint16_t CAN_ID);
 void Motor_LK_Send_Storage_Data(FDCAN_HandleTypeDef *hfdcan, uint16_t CAN_ID);
 

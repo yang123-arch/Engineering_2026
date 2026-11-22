@@ -7,7 +7,8 @@ PRIVATE
 
     motor/Motor_DAMIAO_Driver.c
     motor/Motor_DJI_Driver.c
-    
+    motor/Motor_DM_read.c
+
     motor/Motor_Driver.c
     motor/Motor_LINGKONG_Driver.c
     motor/motor_core.c
@@ -33,7 +34,8 @@ PUBLIC
         motor/Motor_DAMIAO_Driver.h
         motor/Motor_DMAIAO_Type.h
         motor/Motor_DJI_Driver.h
-        
+        motor/Motor_DM_read.h
+
         motor/Motor_Driver.h
         motor/Motor_LINGKONG_Driver.h
         motor/motor_core.h

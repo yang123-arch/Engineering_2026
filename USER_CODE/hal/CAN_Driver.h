@@ -20,4 +20,8 @@ void CAN_Filter_Init(FDCAN_HandleTypeDef *hfdcan);
         有数据 + 硬件 FIFO 有位则写，三条都空则阻塞等通知 |===*/
 void CAN_TX_Task(void *argument);
 
+/*===| 手动排空一轮发送队列：只给不启动 RTOS 内核的临时工具用（Motor_DM_read）。
+        内核运行时队列由 CAN_TX_Task 消费，不要调用 |===*/
+void CAN_TX_Flush(void);
+
 #endif

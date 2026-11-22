@@ -7,7 +7,7 @@
 
 void USB_Init(void);
 
-uint8_t USB_Send(uint8_t *Data, uint8_t Length); // 返回 0（USBD_OK）= 已开始发送
+uint8_t USB_Send(uint8_t *Data, uint16_t Length); // 返回 0（USBD_OK）= 已开始发送
 void USB_ReceiveCallback(uint8_t *buf, uint32_t len);
 
 void USB_Printf(const char *fmt,...);

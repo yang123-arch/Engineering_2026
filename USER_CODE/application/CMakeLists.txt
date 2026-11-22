@@ -17,7 +17,6 @@ PRIVATE
     UI/ui_g.c
     UI/ui_interface.c
     UI/ui_stdio.c
-    ../common/Compensation.c
 PUBLIC
     FILE_SET HEADERS
     BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}

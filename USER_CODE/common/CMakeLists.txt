@@ -2,20 +2,26 @@ add_library(common STATIC)
 
 target_sources(common
 PRIVATE
+    arm_feedforward.c
+    rnea.c
     chirp.c
     controller.c
     CRC8_CRC16.c
     Function.c
     kalman_filter.c
     PID.c
+    polynomial_fitting.c
     QuaternionEKF.c
     RingBuffer.c
+    Stribeck.c
     Trajectory_occurs.c
     user_lib.c
 PUBLIC
     FILE_SET HEADERS
     BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}
     FILES
+        arm_feedforward.h
+        rnea.h
         chirp.h
         controller.h
         CRC8_CRC16.h
@@ -23,8 +29,10 @@ PUBLIC
         kalman_filter.h
         PID.h
         control_units.h
+        polynomial_fitting.h
         QuaternionEKF.h
         RingBuffer.h
+        Stribeck.h
         Trajectory_occurs.h
         user_lib.h
         Vofa.h

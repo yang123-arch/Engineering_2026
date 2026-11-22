@@ -40,6 +40,7 @@
 #include "INS.h"
 #include "error_core.h"
 #include "motor_init.h"
+#include "Motor_DM_read.h"
 #include "USB_Driver.h"
 
 /* USER CODE END Includes */
@@ -51,7 +52,7 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-
+#define DM_VMAX_TARGET 10.0f /* gimbal DM 电机 VMAX 上限 (rad/s), 须与 Motor_DMAIAO_Type.h 的 V_LIMIT 一致 */
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -62,7 +63,10 @@
 /* Private variables ---------------------------------------------------------*/
 
 /* USER CODE BEGIN PV */
-
+#if MOTOR_DM_READ_MODE
+volatile uint8_t g_dm_cap_done = 0U; /* 1 = 已执行完毕 */
+volatile int g_dm_cap_fail = -1;     /* 失败电机数; -1 = 未执行/参数错误, 0 = 全部通过 */
+#endif
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -154,11 +158,18 @@ int main(void)
   /* USER CODE END 2 */
 
   /* Init scheduler */
+#if !MOTOR_DM_READ_MODE
   osKernelInitialize();  /* Call init function for freertos objects (in cmsis_os2.c) */
   MX_FREERTOS_Init();
 
   /* Start scheduler */
   osKernelStart();
+#else
+  /* DM 参数工具模式: 不进入内核, 由 while 循环里的 Motor_DM_Cap_VMax() 手动冲刷 CAN 发送缓冲 */
+  // osKernelInitialize();
+  // MX_FREERTOS_Init();
+  // osKernelStart();
+#endif
 
   /* We should never get here as control is now taken by the scheduler */
 
@@ -168,6 +179,15 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+#if MOTOR_DM_READ_MODE
+    /* 只执行一次: 读全部 gimbal DM 电机参数 -> V_LIMIT>10 的写成 10 -> 存储 -> 重读校验
+     * 结果见 g_dm_vmax_tune[] / g_dm_cap_fail (0 = 全部通过). 完成后蜂鸣器提示并空转. */
+    if (!g_dm_cap_done) {
+      g_dm_cap_fail = Motor_DM_Cap_VMax(DM_VMAX_TARGET);
+      g_dm_cap_done = 1U;
+    }
+    HAL_Delay(100);
+#endif
   }
   /* USER CODE END 3 */
 }

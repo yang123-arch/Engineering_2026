@@ -2,6 +2,7 @@
 #define __JOINT_CALC_H__
 
 #include "PID.h"
+#include "Stribeck.h"
 #include "Trajectory_occurs.h"
 #include "motor_core.h"
 
@@ -11,19 +12,18 @@ typedef enum {
   JOINT_MODE_CASCADE,   // target: rad，位置环输出 rad/s
 } joint_mode_t;
 
-/* 与 scripts/friction_id.py 的 Stribeck 模型一致。
- * tau = smooth_sign(v) * [Fc + (Fs-Fc)*exp(-(abs(v)/Vs)^2)] + Fv*v
- * smooth_sign(v)=clamp(v/Veps,-1,1)，在零速附近连续退到 0。
- * 参数应按速度环使用的轴端/方向辨识；仅供输出单位为 N·m 的设备使用。
- */
+/* 保留关节初始化使用的类型名；模型参数定义归 common/Stribeck。 */
+typedef Stribeck_Params_TypeDef joint_friction_params_t;
+
+/* 控制计算入口一次性锁存反馈；q/v/力矩/序号来自同一个接收快照。
+ * 仅关中断复制标量，PID 和 USB 均在临界区外运行。 */
 typedef struct {
-  float Fc_Nm;
-  float Fs_Nm;
-  float Vs_RadS;
-  float Fv_NmPerRadS;
-  float Veps_RadS;
-  float Max_Nm;
-} joint_friction_params_t;
+  float position, velocity, torque, raw_position, estimated_velocity;
+  float zero_offset;
+  uint32_t control_cycle, feedback_cycle, feedback_count;
+  uint8_t online, error, initialized, enabled;
+  int8_t temperature;
+} joint_feedback_t;
 
 typedef struct {
   motor_device_t *dev;
@@ -43,6 +43,9 @@ typedef struct {
   float trajectory_velocity_ff;
   float trajectory_acceleration_ref;
   uint8_t trajectory_enabled;
+
+  joint_feedback_t feedback; // 最近一次 joint_calc 使用的实际反馈快照
+  uint8_t control_valid;     // 本次 joint_calc 完成；失败时 PID 观察值可能仍是上一拍
 
   float output;            // 速度 PID + 摩擦补偿，受速度环输出限幅约束
 } joint_t;

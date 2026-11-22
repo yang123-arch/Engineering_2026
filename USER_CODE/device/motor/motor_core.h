@@ -72,10 +72,14 @@ typedef struct {
   uint16_t Encoder_Last;            // 上一个编码器值
   int32_t Round;                    // 圈数
   uint8_t Position_Initialized;   // 首帧不做位置过圈判断
-  float Angle_Rad;                 // 单圈/协议位置[rad]，控制反馈
-  float Angle_Last_Rad;            // 上一次协议位置[rad]
-  float Total_Angle_Rad;           // 连续位置[rad]
-  float Total_Angle_Last_Rad;      // 差分测速历史[rad]
+  float Zero_Offset_Rad;           // 软件零点[rad]：反馈 = 原始位置 - 零点；0 不偏移
+  float Applied_Zero_Offset_Rad;   // 最近应用的零点，用于同步差分测速历史
+  float Raw_Angle_Rad;             // 原始单圈/协议位置[rad]，用于过圈判断
+  float Raw_Total_Angle_Rad;       // 未减软件零点的连续位置[rad]
+  float Angle_Rad;                 // 减软件零点后的单圈/协议位置[rad]，不重新回绕
+  float Angle_Last_Rad;            // 上一次解码位置[rad]，与 Angle_Rad 同坐标
+  float Total_Angle_Rad;           // 减软件零点后的连续位置[rad]
+  float Total_Angle_Last_Rad;      // 同软件坐标下的差分测速历史[rad]
   float Velocity_RadS;            // 协议速度[rad/s]
   float Estimated_Velocity_RadS;   // 位置差分低通速度[rad/s]
   float Camera_Offset_Rad;         // 相机输出轴零偏[rad]
@@ -113,6 +117,27 @@ static inline void motor_update_debug_units(motor_data_t *data) {
 }
 
 
+/* 驱动先用原始位置解圈，再统一写入控制反馈；不要用偏移后的角度判断过圈。
+ * 也支持调试器直接修改 Zero_Offset_Rad：下一帧同步测速历史，避免虚假速度。
+ * Raw_* 只用于协议解码/标定，控制代码仍使用 Angle_Rad/Total_Angle_Rad。 */
+static inline void motor_store_position(motor_data_t *data, float raw_angle,
+                                         float raw_total_angle) {
+  float offset = data->Zero_Offset_Rad;
+  data->Raw_Angle_Rad = raw_angle;
+  data->Raw_Total_Angle_Rad = raw_total_angle;
+  data->Angle_Rad = raw_angle - offset;
+  data->Angle_Last_Rad = data->Angle_Rad;
+  data->Total_Angle_Rad = raw_total_angle - offset;
+  if (data->Position_Initialized == 0U)
+    data->Total_Angle_Last_Rad = data->Total_Angle_Rad;
+  else
+    data->Total_Angle_Last_Rad -= offset - data->Applied_Zero_Offset_Rad;
+  data->Applied_Zero_Offset_Rad = offset;
+  data->Position_Initialized = 1U;
+  motor_update_debug_units(data);
+}
+
+
 /*===| 二、函数操作表（驱动实现，填 NULL 表示不支持）|===*/
 
 struct motor_device_t; // 前置声明
@@ -132,7 +157,7 @@ typedef struct {
   int (*enable)(struct motor_device_t *dev);   // 使能
   int (*disable)(struct motor_device_t *dev);  // 失能
   int (*clear)(struct motor_device_t *dev);    // 清除故障
-  int (*set_zero)(struct motor_device_t *dev); // 设置当前机械零点
+  int (*set_zero)(struct motor_device_t *dev); // 将当前位置设为软件零点，不写电机寄存器
 
   /**
    * @brief 恢复：失联/故障后的自愈流程（error_core 调用，见 error_core.h）
@@ -201,6 +226,7 @@ typedef struct motor_device_t {
   float output; // 上层最后写入的控制值（驱动限幅后回写实际下发值）
 
   volatile uint32_t feedback_count; // 成功解码的反馈帧数，用于检查采样是否新鲜
+  volatile uint32_t feedback_cycle; // RX 入口 DWT 周期；与反馈快照一起读取，不是指令应答号
 
   motor_data_t data; // 本设备的反馈数据
 } motor_device_t;
@@ -324,6 +350,17 @@ static inline int motor_clear(motor_device_t *dev) {
   return dev->ops->clear(dev);
 }
 
+/* 设置指定软件零点（单位 rad），立即同步已有反馈及测速历史。
+ * 可在首帧前配置；不修改硬件零点，不保存到电机 Flash。 */
+int motor_set_zero_offset(motor_device_t *dev, float zero_offset_rad);
+
+/* 驱动共用的软件设零回调；尚未收到位置反馈时返回 -1。 */
+int motor_set_current_zero(motor_device_t *dev);
+
+/* 兼容旧的总线 + tx_id 设零入口。 */
+motor_device_t *motor_find_by_tx_id(FDCAN_HandleTypeDef *hfdcan, uint16_t tx_id);
+
+/* 运行时设零仅保存在 RAM；固定上电零点在 motor_init.c 的设备表中配置。 */
 static inline int motor_set_zero(motor_device_t *dev) {
   if (dev == NULL || dev->ops == NULL || dev->ops->set_zero == NULL)
     return -1;

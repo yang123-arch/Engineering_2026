@@ -113,7 +113,7 @@ void Motor_DJI_Storage_Data(uint8_t *Data,
   Motor_Data_Struct->Torque = (int16_t)(Data[4] << 8 | Data[5]);
   Motor_Data_Struct->Temperature = (int8_t)(Data[6]);
 
-  Motor_Data_Struct->Angle_Rad =
+  float raw_angle =
       (Motor_Data_Struct->Encoder - 4096.0f) * CONTROL_PI / 4096.0f;
 
   /*===| 得到总角度值 |===*/
@@ -121,15 +121,12 @@ void Motor_DJI_Storage_Data(uint8_t *Data,
     Motor_Data_Struct->Round--;
   else if (Motor_Data_Struct->Position_Initialized && Motor_Data_Struct->Encoder - Motor_Data_Struct->Encoder_Last < -4096)
     Motor_Data_Struct->Round++;
-  Motor_Data_Struct->Total_Angle_Rad =
-      CONTROL_TWO_PI *
+  float raw_total = CONTROL_TWO_PI *
       (Motor_Data_Struct->Round + Motor_Data_Struct->Encoder / 8192.0f);
 
   /*===| 记录编码器值 |===*/
   Motor_Data_Struct->Encoder_Last = Motor_Data_Struct->Encoder;
-  Motor_Data_Struct->Angle_Last_Rad = Motor_Data_Struct->Angle_Rad;
-  Motor_Data_Struct->Position_Initialized = 1U;
-  motor_update_debug_units(Motor_Data_Struct);
+  motor_store_position(Motor_Data_Struct, raw_angle, raw_total);
 
   Motor_Data_Struct->If_Online = 1;
 }
@@ -389,7 +386,7 @@ static const motor_ops_t s_dji_ops = {
     .enable = Motor_DJI_Ops_Enable,
     .disable = Motor_DJI_Ops_Disable,
     .clear = NULL,    // 大疆电调无清故障指令
-    .set_zero = NULL, // 无设置零点指令
+    .set_zero = motor_set_current_zero,
     .recover = Motor_DJI_Ops_Recover,
     .storage_data = Motor_DJI_Ops_StorageData,
     .set_value = Motor_DJI_Ops_SetValue,
