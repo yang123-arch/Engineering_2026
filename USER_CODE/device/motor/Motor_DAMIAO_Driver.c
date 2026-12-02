@@ -33,9 +33,9 @@
 #define MOTOR_DM_1TO4_CH_MAX 4U
 
 /*===| 失联恢复参数（单机与一拖四共用）|===*/
-#define MOTOR_DM_RECOVER_TIMEOUT_US 2000U  // 每一步等回码的最长时间
-#define MOTOR_DM_1TO4_CLEAR_WAIT_US 1000U  // 一拖四清故障到使能的固定间隔
-#define MOTOR_DM_RECOVER_RETRY_MAX 3U      // 连续失败几次后进入退避
+#define MOTOR_DM_RECOVER_TIMEOUT_US 2000U // 每一步等回码的最长时间
+#define MOTOR_DM_1TO4_CLEAR_WAIT_US 1000U // 一拖四清故障到使能的固定间隔
+#define MOTOR_DM_RECOVER_RETRY_MAX 3U // 连续失败几次后进入退避
 #define MOTOR_DM_RECOVER_HOLDOFF_US 30000U // 退避时长：失联电机不刷屏总线
 
 /**
@@ -227,12 +227,15 @@ int DM_float_to_uint(float x, float x_min, float x_max, int bits) {
  */
 void Motor_DM_Storage_Data(uint8_t *Data, Motor_Data_StructTypeDef *data,
                            float q_limit, float v_limit, float t_limit) {
-  /*===| 协议解包 |===*/
+  /*===| 协议解包：D[0]=ID|ERR<<4, D[1..2]=POS, D[3..4]=VEL|T[11:8],
+   * D[5]=T[7:0], D[6]=T_MOS, D[7]=T_Rotor |===*/
+  uint8_t MotorId = Data[0] & 0x0FU;
   uint8_t ErrCode = Data[0] >> 4;
   int p_int = (Data[1] << 8) | Data[2];
   int v_int = (Data[3] << 4) | (Data[4] >> 4);
   int t_int = ((Data[4] & 0xF) << 8) | Data[5];
-  int temperature = Data[6];
+  int8_t t_mos = (int8_t)Data[6];
+  int8_t t_rotor = (int8_t)Data[7];
 
   /*===| 转移数据 |===*/
   float raw_angle = DM_uint_to_float(p_int, -q_limit, q_limit, 16);
@@ -241,7 +244,9 @@ void Motor_DM_Storage_Data(uint8_t *Data, Motor_Data_StructTypeDef *data,
   if (t_limit <= 0.0f)
     t_limit = T_MAX;
   data->Torque = DM_uint_to_float(t_int, -t_limit, t_limit, 12);
-  data->Temperature = (int8_t)temperature;
+  data->Temperature = t_mos;
+  data->Rotor_Temperature = t_rotor;
+  data->Motor_ID = MotorId;
 
   /* 协议位置回绕跨度为 2*PMAX；4340 的 PMAX=12.5，不能按 2π 解圈。 */
   if (data->Position_Initialized != 0U) {
@@ -251,7 +256,8 @@ void Motor_DM_Storage_Data(uint8_t *Data, Motor_Data_StructTypeDef *data,
     else if (delta < -q_limit)
       data->Round++;
   }
-  motor_store_position(data, raw_angle, 2.0f * q_limit * data->Round + raw_angle);
+  motor_store_position(data, raw_angle,
+                       2.0f * q_limit * data->Round + raw_angle);
   data->Error = ErrCode;
 
   /* 在线标志不在这里置：算不算在线要和"应用想让它使能还是失能"比，
@@ -304,7 +310,8 @@ void Motor_DM1to4_ClearErr(FDCAN_HandleTypeDef *hfdcan, uint16_t CAN_ID) {
 void Motor_DM1to4_Storage_Data(uint8_t *Data, Motor_Data_StructTypeDef *data) {
   /*===| 协议解包 |===*/
   data->Encoder = (uint16_t)(Data[0] << 8 | Data[1]);
-  data->Velocity_RadS = (int16_t)(Data[2] << 8 | Data[3]) * (RPM_TO_RAD_S / 100.0f);
+  data->Velocity_RadS =
+      (int16_t)(Data[2] << 8 | Data[3]) * (RPM_TO_RAD_S / 100.0f);
   data->Torque = (int16_t)(Data[4] << 8 | Data[5]);
   data->Temperature = (int8_t)(Data[6]);
 
@@ -313,7 +320,8 @@ void Motor_DM1to4_Storage_Data(uint8_t *Data, Motor_Data_StructTypeDef *data) {
   /*===| 得到总角度值 |===*/
   if (data->Position_Initialized && data->Encoder - data->Encoder_Last > 4096)
     data->Round--;
-  else if (data->Position_Initialized && data->Encoder - data->Encoder_Last < -4096)
+  else if (data->Position_Initialized &&
+           data->Encoder - data->Encoder_Last < -4096)
     data->Round++;
   float raw_total = CONTROL_TWO_PI * (data->Round + data->Encoder / 8192.0f);
 
@@ -338,12 +346,12 @@ typedef struct {
   float q_limit; // 位置量程 [rad]（±），MIT 编码 + 反馈解码共用
   float v_limit; // 速度量程 [rad/s]（±），MIT 编码 + 反馈解码共用
   float t_limit; // 力矩量程 [N·m]（±），输出限幅 + MIT 编码 + 反馈解码共用
-  float p_des;                     // MIT 位置目标（默认 0，纯力矩）
-  float v_des;                     // MIT 速度目标（默认 0）
-  float kp;                        // MIT Kp（默认 0）
-  float kd;                        // MIT Kd（默认 0）
-  volatile uint32_t rx_count;      // 回码计数：接收中断里加，恢复流程只读
-  dm_recover_t recover;            // 失联恢复状态机
+  float p_des;                // MIT 位置目标（默认 0，纯力矩）
+  float v_des;                // MIT 速度目标（默认 0）
+  float kp;                   // MIT Kp（默认 0）
+  float kd;                   // MIT Kd（默认 0）
+  volatile uint32_t rx_count; // 回码计数：接收中断里加，恢复流程只读
+  dm_recover_t recover; // 失联恢复状态机
 } dm_ctx_t;
 
 static dm_ctx_t s_dm_ctx[MOTOR_DM_CTX_MAX];
@@ -360,10 +368,9 @@ static void Motor_DM_Ops_StorageData(motor_device_t *dev, const uint8_t *data) {
   /* 在线 = 状态码和应用期望一致：应用使能时要回 1，应用失能时回 0 也算。
      达妙失能后照样回帧，停机期间不会被 error_core 判成失联；故障码、
      或者该使能却没使能，都判失联，交给恢复流程 */
-  uint8_t expect = (dev->enabled != 0U) ? MOTOR_DM_STATE_ENABLED
-                                        : MOTOR_DM_STATE_DISABLED;
-  if (dev->data.Error == expect)
-    dev->data.If_Online = 1U;
+  uint8_t expect =
+      (dev->enabled != 0U) ? MOTOR_DM_STATE_ENABLED : MOTOR_DM_STATE_DISABLED;
+  dev->data.If_Online = (dev->data.Error == expect) ? 1U : 0U;
 
   /* 回码计数：恢复流程拿它和发命令时的快照比，判断有没有收到新回码
      （中断整段跑完任务才能继续，任务看到新计数时 data.Error 已经更新） */
@@ -508,6 +515,14 @@ static int Motor_DM_Ops_Recover(motor_device_t *dev) {
   return 0;
 }
 
+static int Motor_DM_Ops_MatchRx(const motor_device_t *dev,
+                                const uint8_t *data) {
+  if (dev == NULL || data == NULL)
+    return 0;
+  /* 反馈帧 D[0] = ID|ERR<<4；支持 Master ID 为 0（多电机共用 rx_id）场景 */
+  return ((data[0] & 0x0FU) == (uint8_t)(dev->tx_id & 0x0FU)) ? 1 : 0;
+}
+
 static const motor_ops_t s_dm_ops = {
     .enable = Motor_DM_Ops_Enable,
     .disable = Motor_DM_Ops_Disable,
@@ -516,6 +531,7 @@ static const motor_ops_t s_dm_ops = {
     .recover = Motor_DM_Ops_Recover,
     .storage_data = Motor_DM_Ops_StorageData,
     .set_value = Motor_DM_Ops_SetValue,
+    .match_rx = Motor_DM_Ops_MatchRx,
 };
 
 /**
@@ -566,8 +582,8 @@ int Motor_DM_SetMITParams(motor_device_t *dev, float p, float v, float kp,
 
 /**
  * @brief probe：给单机设备挂上下文，并按型号写死 q/v/t 三段限幅
- * @note  3507 / 8009 / 8009P / 8006 / 4340 / 4310 的 q/v/t 等于电机寄存器读出值；
- *        4005 没读过寄存器，沿用达妙默认（q=±π、v=±30）；
+ * @note  3507 / 8009 / 8009P / 8006 / 4340 / 4310 的 q/v/t
+ * 等于电机寄存器读出值； 4005 没读过寄存器，沿用达妙默认（q=±π、v=±30）；
  *        DM_DJI 沿用旧工程 16384 原始值区间，motor_init.c 现有
  *        设备表全部走该兼容型号，与旧版 MIT 编码行为一致。
  */
@@ -749,7 +765,8 @@ typedef struct {
   float commit_ms;        // 上次发帧时的 DWT 时间戳[ms]
   float current_max;      // 电流限幅 [A]，probe 时按型号写死
   /* 恢复状态按通道分：4 个通道可能各自失联，谁先恢复谁先走完 */
-  volatile uint32_t rx_count[MOTOR_DM_1TO4_CH_MAX]; // 每通道回码计数（中断里加）
+  volatile uint32_t
+      rx_count[MOTOR_DM_1TO4_CH_MAX]; // 每通道回码计数（中断里加）
   dm_recover_t recover[MOTOR_DM_1TO4_CH_MAX];
 } dm1to4_ctx_t;
 
@@ -762,6 +779,8 @@ static void Motor_DM_Ops_StorageData1to4(motor_device_t *dev,
                                          const uint8_t *data) {
   dm1to4_ctx_t *ctx = (dm1to4_ctx_t *)dev->ctx;
   Motor_DM1to4_Storage_Data((uint8_t *)data, &dev->data);
+  /* 统一成与 set_value 一致的安培单位 [A]（±16384 对应 ±20 A） */
+  dev->data.Torque /= MOTOR_DM_1TO4_RAW_PER_AMP;
 
   /* 本通道回码计数：恢复流程据此判断使能后有没有收到新回码 */
   if (ctx != NULL && dev->channel >= 0 &&

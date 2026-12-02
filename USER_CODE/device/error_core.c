@@ -37,9 +37,15 @@ static int Error_Motor_Recover(error_ctx_t *ctx) {
   if (ctx == NULL || ctx->id >= g_motor_device_count)
     return 1; /* 没有对应设备：算完成，别让恢复任务反复自旋 */
 
+  motor_device_t *dev = &g_motor_devices[ctx->id];
   /* 该型号没实现 recover 时 motor_recover() 返回 -1：同样算完成 */
-  int ret = motor_recover(&g_motor_devices[ctx->id]);
-  return (ret < 0) ? 1 : ret;
+  int ret = motor_recover(dev);
+  if (ret != 0) {
+    dev->recovering = 0U;
+    return 1;
+  }
+  dev->recovering = (dev->enabled != 0U) ? 1U : 0U;
+  return 0;
 }
 
 /*===|==================== 三、建表 ====================|===*/
@@ -61,7 +67,8 @@ int error_core_init(void) {
     ctx->state = (uint8_t)ERR_NORMAL;
     ctx->counter = 0U;
     ctx->counter_limit = ERROR_COUNT_LIMIT_DEFAULT;
-    ctx->if_online = &g_motor_devices[i].data.If_Online;
+    /* 消费专用 online_rx_ping，保留 data.If_Online 给控制层与 v4 遥测作持久在线状态。 */
+    ctx->if_online = &g_motor_devices[i].online_rx_ping;
     ctx->recover_fn = Error_Motor_Recover;
   }
 
@@ -105,6 +112,16 @@ void error_core_update(error_ctx_t *ctx) {
      中间设备要是自己回来了，上面的分支会把计数清零，不再打扰恢复任务 */
   ctx->state = (uint8_t)ERR_LOST;
   ctx->counter = 0U;
+  if (ctx->id < g_motor_device_count &&
+      ctx->if_online == &g_motor_devices[ctx->id].online_rx_ping) {
+    motor_device_t *dev = &g_motor_devices[ctx->id];
+    dev->data.If_Online = 0U;
+    /* 已使能且存在恢复任务/流程时提前置位 recovering，封堵通知发出后到
+       Error_Deal_Task 跑出第一步之前被高优先级控制任务插队发帧的窗口 */
+    if (g_recovery_task_handle != NULL && dev->enabled != 0U &&
+        dev->ops != NULL && dev->ops->recover != NULL)
+      dev->recovering = 1U;
+  }
 
   if (g_recovery_task_handle != NULL)
     xTaskNotify(g_recovery_task_handle, ERROR_NOTIFY_BIT(ctx->id), eSetBits);

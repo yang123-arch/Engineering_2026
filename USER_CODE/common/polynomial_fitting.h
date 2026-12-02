@@ -28,8 +28,12 @@ uint8_t Poly_Fit_Params_Valid(const Poly_Fit_Params_TypeDef *params);
  * 非法参数或非有限输入返回 0。 */
 float Poly_Fit_Calculate(const Poly_Fit_Params_TypeDef *params, float input);
 
-/* J4 线束静态力矩拟合（来源：scripts/out/j4_01_prelim/vofa_j4_03_friction.txt）。 */
+/* J4 线束静态力矩拟合（来源：static_calib/arm_static_model_params.h 联合拟合）。 */
 extern const Poly_Fit_Params_TypeDef J4_Harness_Poly_Params;
 float Poly_Fit_J4_Harness_Torque(float angle_rad);
+
+/* J6 线束静态力矩拟合（来源：static_calib/arm_static_model_params.h 联合拟合）。 */
+extern const Poly_Fit_Params_TypeDef J6_Harness_Poly_Params;
+float Poly_Fit_J6_Harness_Torque(float angle_rad);
 
 #endif

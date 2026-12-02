@@ -7,6 +7,7 @@
 #include "Aim.h"
 #include "Function.h"
 #include "INS.h"
+#include "Inertia_scheduling.h"
 #include "Motor_DAMIAO_Driver.h"
 #include "Motor_DM_read.h"
 #include "Motor_LINGKONG_Driver.h"
@@ -19,9 +20,10 @@
 #include <math.h>
 #include <stdint.h>
 
-#if GIMBAL_MOTOR_TEST && LEG_CHIRP_TEST
+#if (GIMBAL_MOTOR_TEST || GIMBAL_RNEA_TEST || GIMBAL_GRAVITY_FLOAT_TEST) &&    \
+    LEG_CHIRP_TEST
 #error                                                                         \
-    "GIMBAL_MOTOR_TEST 要云台任务在跑：先把 Chassis.h 的 LEG_CHIRP_TEST 改成 0"
+    "GIMBAL_MOTOR_TEST / GIMBAL_RNEA_TEST / GIMBAL_GRAVITY_FLOAT_TEST 要云台任务在跑：先把 Chassis.h 的 LEG_CHIRP_TEST 改成 0"
 #endif
 
 #include "FreeRTOS.h"
@@ -32,8 +34,8 @@
 #endif
 
 /* Timing contract: fast joints run every 1 ms. The J4 test guard is checked
- * every 1 ms, while its PID/submit path and the remaining joints run every 2
- * ms. */
+ * every 1 ms, while FDCAN3 500 Hz joints are staggered across even (J4/J5)
+ * and odd (J6/J7/Clap) 1 ms ticks. */
 #define GIMBAL_CONTROL_PERIOD_MS 1U
 #define GIMBAL_CONTROL_DT (0.001f * GIMBAL_CONTROL_PERIOD_MS)
 #define GIMBAL_SLOW_DIVIDER 2U
@@ -80,13 +82,19 @@ Gimbal_Control_StructTypeDef Gimbal_Control_Struct = {
 arm_ff_config_t Gimbal_RNEA_Config;
 arm_ff_state_t Gimbal_RNEA_State;
 volatile float Gimbal_RNEA_Execution_us;
+/* Gimbal_Task 一轮执行耗时统计（不含 vTaskDelayUntil 阻塞时间） */
+volatile uint32_t task_cycles_total = 0;
+volatile uint32_t task_cycles_count = 0;
+volatile float task_time_avg_us = 0.0f;
+volatile float task_time_max_us = 0.0f;
 /* A1/A2/B keep their original plant by default; normal control uses RNEA. */
 volatile uint8_t Gimbal_Gravity_Feedforward_Enabled =
     GIMBAL_MOTOR_TEST ? 0U : 1U;
-/* J4
- * 线束静态力矩补偿开关（1=启用多项式前馈，0=关闭）；正常模式与单关节测试共用。
+/* J4 / J6
+ * 线束静态力矩补偿开关（1=启用多项式前馈，0=关闭）；正常模式与测试共用。
  */
 volatile uint8_t Gimbal_J4_Harness_Feedforward_Enabled = 1U;
+volatile uint8_t Gimbal_J6_Harness_Feedforward_Enabled = 1U;
 
 static inline float Gimbal_Gravity_Feedforward(uint8_t joint_index) {
   if (Gimbal_Gravity_Feedforward_Enabled == 0U ||
@@ -105,6 +113,18 @@ static inline float Gimbal_J4_Harness_Feedforward(void) {
                 ? *Gimbal_Control_Struct.J4.position_fb
                 : dev->data.Total_Angle_Rad;
   return Poly_Fit_J4_Harness_Torque(q);
+}
+
+static inline float Gimbal_J6_Harness_Feedforward(void) {
+  if (Gimbal_J6_Harness_Feedforward_Enabled == 0U)
+    return 0.0f;
+  const motor_device_t *dev = Gimbal_Control_Struct.J6.dev;
+  if (dev == NULL || dev->data.Position_Initialized == 0U)
+    return 0.0f;
+  float q = Gimbal_Control_Struct.J6.position_fb != NULL
+                ? *Gimbal_Control_Struct.J6.position_fb
+                : dev->data.Total_Angle_Rad;
+  return Poly_Fit_J6_Harness_Torque(q);
 }
 
 /* Bound the combined PID/friction/RNEA request to the existing joint limit.
@@ -175,6 +195,109 @@ static void Gimbal_Update_RNEA(void) {
                              (1000000.0f / (float)SystemCoreClock);
 }
 
+static void Gimbal_Update_Inertia_Scheduling(void) {
+  if (Gimbal_Control_Struct.J4.inertia_sched_enabled == 0U)
+    return;
+
+  joint_t *joints[INERTIA_SCHED_NQ] = {
+      &Gimbal_Control_Struct.Yaw,    &Gimbal_Control_Struct.Pitch1,
+      &Gimbal_Control_Struct.Pitch2, &Gimbal_Control_Struct.J4,
+      &Gimbal_Control_Struct.J5,     &Gimbal_Control_Struct.J6,
+      &Gimbal_Control_Struct.J7};
+  float joint_q[INERTIA_SCHED_NQ] = {0};
+  static uint32_t last_count[INERTIA_SCHED_NQ];
+  static uint8_t missed_cycles[INERTIA_SCHED_NQ];
+  uint8_t wrist_valid_mask = 0U;
+
+  uint32_t primask = __get_PRIMASK();
+  __disable_irq();
+  const uint32_t snapshot_cycle = DWT->CYCCNT;
+  for (unsigned i = 0; i < INERTIA_SCHED_NQ; ++i) {
+    const motor_device_t *dev = joints[i]->dev;
+    if (dev == NULL)
+      continue;
+    joint_q[i] = dev->data.Total_Angle_Rad;
+    if (dev->feedback_count != last_count[i]) {
+      last_count[i] = dev->feedback_count;
+      missed_cycles[i] = 0U;
+    } else if (missed_cycles[i] < 255U) {
+      ++missed_cycles[i];
+    }
+    /* J4 链路反射惯量仅取决于远端腕关节 J5/J6/J7 (索引 4..6)。
+       本函数按 500 Hz 慢环调用，missed_cycles 上限按 GIMBAL_SLOW_DIVIDER 折算，
+       使失联超时窗口与 1 kHz RNEA 同为 20 ms。 */
+    if (i >= 4U && dev->data.Position_Initialized != 0U &&
+        dev->feedback_count != 0U &&
+        missed_cycles[i] < (GIMBAL_RNEA_STALE_CYCLES / GIMBAL_SLOW_DIVIDER) &&
+        (uint32_t)(snapshot_cycle - dev->feedback_cycle) <
+            (SystemCoreClock / 1000U) * GIMBAL_RNEA_STALE_MS) {
+      wrist_valid_mask |= (uint8_t)(1U << (i - 4U));
+    }
+  }
+  if (primask == 0U)
+    __enable_irq();
+
+  if (wrist_valid_mask != 0x07U) {
+    Gimbal_Control_Struct.J4.inertia_state.valid = 0U;
+    return;
+  }
+
+  float q_model[INERTIA_SCHED_NQ] = {0};
+  for (unsigned i = 4U; i < INERTIA_SCHED_NQ; ++i) {
+    float scale = Gimbal_RNEA_Config.model_per_encoder[i];
+    if (!isfinite(scale) || scale == 0.0f)
+      scale = 1.0f;
+    float zero = isfinite(Gimbal_RNEA_Config.model_encoder_zero[i])
+                     ? Gimbal_RNEA_Config.model_encoder_zero[i]
+                     : 0.0f;
+    q_model[i] = (joint_q[i] - zero) * scale;
+  }
+
+  float m_diag[INERTIA_SCHED_NQ] = {0};
+  if (Inertia_Sched_Eval_Arm_Diag(q_model, m_diag) != 0) {
+    Gimbal_Control_Struct.J4.inertia_state.valid = 0U;
+    return;
+  }
+
+  (void)joint_update_inertia_scheduling(&Gimbal_Control_Struct.J4, m_diag[3],
+                                        GIMBAL_SLOW_DT);
+}
+
+/* 统一单关节静态前馈来源：RNEA 重力矩 + J4/J6 线束弹性矩；
+   正常控制与测试模式共用此函数，避免前馈在多处各算一套。 */
+static inline float Gimbal_Joint_Feedforward(uint8_t joint_index) {
+  float ff = Gimbal_Gravity_Feedforward(joint_index);
+  if (joint_index == 3U) {
+    float h = Gimbal_J4_Harness_Feedforward();
+#if defined(GIMBAL_GRAVITY_FLOAT_TEST) && GIMBAL_GRAVITY_FLOAT_TEST
+    h *= Gimbal_RNEA_State.engage_gain;
+#endif
+    ff += h;
+  } else if (joint_index == 5U) {
+    float h = Gimbal_J6_Harness_Feedforward();
+#if defined(GIMBAL_GRAVITY_FLOAT_TEST) && GIMBAL_GRAVITY_FLOAT_TEST
+    h *= Gimbal_RNEA_State.engage_gain;
+#endif
+    ff += h;
+  }
+  return ff;
+}
+
+#if GIMBAL_MOTOR_TEST
+static inline float Gimbal_Test_Joint_Feedforward(const joint_t *joint) {
+  const joint_t *const rnea_joints[RNEA_NQ] = {
+      &Gimbal_Control_Struct.Yaw,    &Gimbal_Control_Struct.Pitch1,
+      &Gimbal_Control_Struct.Pitch2, &Gimbal_Control_Struct.J4,
+      &Gimbal_Control_Struct.J5,     &Gimbal_Control_Struct.J6,
+      &Gimbal_Control_Struct.J7};
+  for (uint8_t i = 0U; i < RNEA_NQ; i++) {
+    if (joint == rnea_joints[i])
+      return Gimbal_Joint_Feedforward(i);
+  }
+  return 0.0f;
+}
+#endif
+
 /*===| 旧 PID 参数换算到具体型号（Motor_DMAIAO_Type.h 的 MOTOR_DM_DJI_K_X）|===
  *      PID_Init 里仍写旧工程整定的数，乘上换算系数后输出和用 DM_DJI 时一致：
  *        速度环输出从 ±16384 原始值改成 N·m：全部参数 × KT
@@ -203,12 +326,13 @@ static void Gimbal_Update_RNEA(void) {
 volatile uint8_t Gimbal_Normal_Log_Enabled = 1U;
 static joint_diag_log_t s_normal_log;
 
-static int Gimbal_Pitch_Set_Value(motor_device_t *dev, float command) {
-  uint8_t index = dev == Gimbal_Control_Struct.Pitch2.dev ? 0U : 1U;
-  return Joint_Diag_Log_Submit(&s_normal_log, index, dev, command);
+static int Gimbal_Diag_Set_Value(uint8_t joint_index, motor_device_t *dev,
+                                 float command) {
+  return Joint_Diag_Log_Submit(&s_normal_log, joint_index, dev, command);
 }
 #else
-#define Gimbal_Pitch_Set_Value motor_set_value
+#define Gimbal_Diag_Set_Value(joint_index, dev, command)                       \
+  motor_set_value((dev), (command))
 #endif
 
 #if GIMBAL_MOTOR_TEST
@@ -262,13 +386,13 @@ static uint32_t Gimbal_Test_Dm_State(const motor_device_t *dev) {
 static const Motor_Test_Slot_TypeDef Gimbal_Test_Raw_Slots[] = {
     /* {关节, 目标指针, 角色, 参与阻塞, 保持目标, 就位容差, 静止判据, 额外检查}
      */
-    {&Gimbal_Control_Struct.Yaw, &Gimbal_Control_Struct.Yaw_Target,
+    {&Gimbal_Control_Struct.Yaw, &Gimbal_Control_Struct.Yaw.q_target,
      MOTOR_TEST_SLOT_HOLD, 1U, GIMBAL_TEST_ZERO_RAW_TARGET, 5.0f, 5.0f,
      Gimbal_Test_Dm_State},
-    {&Gimbal_Control_Struct.Pitch1, &Gimbal_Control_Struct.Pitch1_Target,
+    {&Gimbal_Control_Struct.Pitch1, &Gimbal_Control_Struct.Pitch1.q_target,
      MOTOR_TEST_SLOT_HOLD, 1U, GIMBAL_TEST_PITCH1_RAW_TARGET, 5.0f, 5.0f,
      Gimbal_Test_Dm_State},
-    {&Gimbal_Control_Struct.Pitch2, &Gimbal_Control_Struct.Pitch2_Target,
+    {&Gimbal_Control_Struct.Pitch2, &Gimbal_Control_Struct.Pitch2.q_target,
      MOTOR_TEST_SLOT_HOLD, 1U, GIMBAL_TEST_PITCH2_RAW_TARGET, 5.0f, 5.0f,
      Gimbal_Test_Dm_State},
     /* 被测关节：目标由 Motor_Test 生成，夹具只做健康检查、不写 Target。 */
@@ -276,17 +400,17 @@ static const Motor_Test_Slot_TypeDef Gimbal_Test_Raw_Slots[] = {
      Gimbal_Test_Dm_State},
     /* J5 也是保持关节：必须覆盖 RoboControl 的外部目标，否则测试时兼容/遥控
        目标会直接送进 J5 位置环。 */
-    {&Gimbal_Control_Struct.J5, &Gimbal_Control_Struct.J5_Target,
+    {&Gimbal_Control_Struct.J5, &Gimbal_Control_Struct.J5.q_target,
      MOTOR_TEST_SLOT_HOLD, 1U, GIMBAL_TEST_ZERO_RAW_TARGET, 5.0f, 5.0f,
      Gimbal_Test_Dm_State},
-    {&Gimbal_Control_Struct.J6, &Gimbal_Control_Struct.J6_Target,
+    {&Gimbal_Control_Struct.J6, &Gimbal_Control_Struct.J6.q_target,
      MOTOR_TEST_SLOT_HOLD, 1U, GIMBAL_TEST_ZERO_RAW_TARGET, 5.0f, 5.0f,
      Gimbal_Test_Dm_State},
     /* J7 的状态码含义与其它达妙电机不同，不挂额外检查。 */
-    {&Gimbal_Control_Struct.J7, &Gimbal_Control_Struct.J7_Target,
+    {&Gimbal_Control_Struct.J7, &Gimbal_Control_Struct.J7.q_target,
      MOTOR_TEST_SLOT_HOLD, 1U, GIMBAL_TEST_ZERO_RAW_TARGET, 0.0f, 0.0f, NULL},
     /* Clap 只保持使能时的位置，不参与阻塞：它离线/失能/故障不挡单关节测试。 */
-    {&Gimbal_Control_Struct.Clap, &Gimbal_Control_Struct.Clap_Target,
+    {&Gimbal_Control_Struct.Clap, &Gimbal_Control_Struct.Clap.q_target,
      MOTOR_TEST_SLOT_HOLD, 0U, GIMBAL_TEST_ZERO_RAW_TARGET, 0.0f, 0.0f, NULL},
 };
 
@@ -349,6 +473,35 @@ uint8_t Motor_Test_Prepare(void) {
 
 #endif
 
+#if GIMBAL_RNEA_TEST
+RNEA_Test_TypeDef Gimbal_RNEA_Test;
+
+static uint32_t Gimbal_RNEA_Dm_State(const motor_device_t *dev) {
+  uint8_t expect =
+      (dev->enabled != 0U) ? MOTOR_DM_STATE_ENABLED : MOTOR_DM_STATE_DISABLED;
+  return (dev->data.Error == expect) ? 0U : (uint32_t)(dev->data.Error + 1U);
+}
+
+static void Gimbal_RNEA_Test_Init(void) {
+  const RNEA_Test_Slot_TypeDef slots[RNEA_TEST_AXIS_COUNT] = {
+      {&Gimbal_Control_Struct.Yaw, &Gimbal_Control_Struct.Yaw.q_target,
+       Gimbal_RNEA_Dm_State},
+      {&Gimbal_Control_Struct.Pitch1, &Gimbal_Control_Struct.Pitch1.q_target,
+       Gimbal_RNEA_Dm_State},
+      {&Gimbal_Control_Struct.Pitch2, &Gimbal_Control_Struct.Pitch2.q_target,
+       Gimbal_RNEA_Dm_State},
+      {&Gimbal_Control_Struct.J4, &Gimbal_Control_Struct.J4.q_target,
+       Gimbal_RNEA_Dm_State},
+      {&Gimbal_Control_Struct.J5, &Gimbal_Control_Struct.J5.q_target,
+       Gimbal_RNEA_Dm_State},
+      {&Gimbal_Control_Struct.J6, &Gimbal_Control_Struct.J6.q_target,
+       Gimbal_RNEA_Dm_State},
+      {&Gimbal_Control_Struct.J7, &Gimbal_Control_Struct.J7.q_target, NULL},
+  };
+  (void)RNEA_Test_Init(&Gimbal_RNEA_Test, slots, GIMBAL_CONTROL_DT);
+}
+#endif
+
 static inline float Angle_Limit(float angle, float min, float max) {
   if (angle > max)
     angle = max;
@@ -357,32 +510,127 @@ static inline float Angle_Limit(float angle, float min, float max) {
   return angle;
 }
 
+static inline void Gimbal_Set_Joint_Target(joint_t *j, float target) {
+  if (j == NULL || !isfinite(target))
+    return;
+  if (j->limit_enabled != 0U && isfinite(j->q_min) && isfinite(j->q_max) &&
+      j->q_min < j->q_max) {
+    target = Angle_Limit(target, j->q_min, j->q_max);
+  }
+  j->q_target = target;
+}
+
+#if defined(GIMBAL_GRAVITY_FLOAT_TEST) && GIMBAL_GRAVITY_FLOAT_TEST
+/* 纯重力手推漂浮测试可调阻尼与单向软限位墙参数（默认全 0，即纯重力+线束补偿）。
+ */
+volatile float Gimbal_Float_Viscous_Damping[7] = {0.0f, 0.0f, 0.0f, 0.0f,
+                                                  0.0f, 0.0f, 0.0f};
+volatile float Gimbal_Float_Limit_Stiffness[7] = {0.0f, 0.0f, 0.0f, 0.0f,
+                                                  0.0f, 0.0f, 0.0f};
+volatile float Gimbal_Float_Limit_Damping[7] = {0.0f, 0.0f, 0.0f, 0.0f,
+                                                0.0f, 0.0f, 0.0f};
+
+static void Gimbal_Sync_Float_Targets(void) {
+  joint_t *const joints[8] = {
+      &Gimbal_Control_Struct.Yaw,    &Gimbal_Control_Struct.Pitch1,
+      &Gimbal_Control_Struct.Pitch2, &Gimbal_Control_Struct.J4,
+      &Gimbal_Control_Struct.J5,     &Gimbal_Control_Struct.J6,
+      &Gimbal_Control_Struct.J7,     &Gimbal_Control_Struct.Clap};
+  for (uint8_t i = 0U; i < 8U; i++) {
+    joint_t *j = joints[i];
+    if (j->dev == NULL || j->dev->data.Position_Initialized == 0U)
+      continue;
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    float q = j->dev->data.Total_Angle_Rad;
+    if (primask == 0U)
+      __enable_irq();
+    Gimbal_Set_Joint_Target(j, q);
+  }
+}
+#endif
+
 /* 达妙寄存器读取模式（Motor_DM_read.h 的 MOTOR_DM_READ_MODE）下停用云台控制，
    本任务改为上电读一次寄存器 */
 /* 腿 1 扫频测试（Chassis.h 的 LEG_CHIRP_TEST）期间停用，由 app_freertos.c 的
    弱定义空任务顶上 */
 #if !LEG_CHIRP_TEST
 //#if !MOTOR_DM_READ_MODE
+/* 将尚未完成初始目标同步的关节一次性对齐到首帧实测角度（按软限位限幅），
+ * 防止晚到达帧或编码器跨零初始角度把越界目标带入位置环。 */
+static void Gimbal_Sync_Uninit_Targets(uint8_t *synced_mask) {
+  struct {
+    joint_t *joint;
+    float *target;
+    float *target_last;
+    float min_rad;
+    float max_rad;
+  } const map[8] = {
+      {&Gimbal_Control_Struct.Yaw, &RoboControl_Struct.Robo_Target_Yaw,
+       &RoboControl_Struct.Robo_Target_Yaw_Last, GIMBAL_YAW_MIN_RAD,
+       GIMBAL_YAW_MAX_RAD},
+      {&Gimbal_Control_Struct.Pitch1, &RoboControl_Struct.Robo_Target_Pitch1,
+       &RoboControl_Struct.Robo_Target_Pitch1_Last, GIMBAL_PITCH1_MIN_RAD,
+       GIMBAL_PITCH1_MAX_RAD},
+      {&Gimbal_Control_Struct.Pitch2, &RoboControl_Struct.Robo_Target_Pitch2,
+       &RoboControl_Struct.Robo_Target_Pitch2_Last, GIMBAL_PITCH2_MIN_RAD,
+       GIMBAL_PITCH2_MAX_RAD},
+      {&Gimbal_Control_Struct.J4, &RoboControl_Struct.Robo_Target_J4,
+       &RoboControl_Struct.Robo_Target_J4_Last, GIMBAL_J4_MIN_RAD,
+       GIMBAL_J4_MAX_RAD},
+      {&Gimbal_Control_Struct.J5, &RoboControl_Struct.Robo_Target_J5,
+       &RoboControl_Struct.Robo_Target_J5_Last, GIMBAL_J5_MIN_RAD,
+       GIMBAL_J5_MAX_RAD},
+      {&Gimbal_Control_Struct.J6, &RoboControl_Struct.Robo_Target_J6,
+       &RoboControl_Struct.Robo_Target_J6_Last, GIMBAL_J6_MIN_RAD,
+       GIMBAL_J6_MAX_RAD},
+      {&Gimbal_Control_Struct.J7, &RoboControl_Struct.Robo_Target_J7,
+       &RoboControl_Struct.Robo_Target_J7_Last, GIMBAL_J7_MIN_RAD,
+       GIMBAL_J7_MAX_RAD},
+      {&Gimbal_Control_Struct.Clap, &RoboControl_Struct.Robo_Target_Clap,
+       &RoboControl_Struct.Robo_Target_Clap_Last, GIMBAL_CLAP_MIN_RAD,
+       GIMBAL_CLAP_OPEN_RAD},
+  };
+  for (uint8_t i = 0U; i < 8U; i++) {
+    uint8_t bit = (uint8_t)(1U << i);
+    if ((*synced_mask & bit) != 0U)
+      continue;
+    const motor_device_t *dev = map[i].joint->dev;
+    if (dev == NULL || dev->data.Position_Initialized == 0U)
+      continue;
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    float q = dev->data.Total_Angle_Rad;
+    if (primask == 0U)
+      __enable_irq();
+    if (!isfinite(q))
+      continue;
+    float lo = map[i].min_rad;
+    float hi = map[i].max_rad;
+    if (map[i].joint->limit_enabled != 0U && isfinite(map[i].joint->q_min) &&
+        isfinite(map[i].joint->q_max) &&
+        map[i].joint->q_min < map[i].joint->q_max) {
+      lo = map[i].joint->q_min;
+      hi = map[i].joint->q_max;
+    }
+    q = Angle_Limit(q, lo, hi);
+    primask = __get_PRIMASK();
+    __disable_irq();
+    *map[i].target_last = q;
+    *map[i].target = q;
+    map[i].joint->q_target = q;
+    if (primask == 0U)
+      __enable_irq();
+    if (map[i].joint == &Gimbal_Control_Struct.Clap)
+      RoboControl_Struct.clap_flag = (q >= GIMBAL_CLAP_MID_RAD) ? 1U : 0U;
+    *synced_mask |= bit;
+  }
+}
+
 void Gimbal_Task(void *argument) {
   osDelay(300);
 
-  /*===| 上电瞬间用当前实际位置初始化 PID 目标，避免电机猛转 |===*/
-  RoboControl_Struct.Robo_Target_Yaw =
-      Gimbal_Control_Struct.Yaw.dev->data.Total_Angle_Rad;
-  RoboControl_Struct.Robo_Target_Pitch1 =
-      Gimbal_Control_Struct.Pitch1.dev->data.Total_Angle_Rad;
-  RoboControl_Struct.Robo_Target_Pitch2 =
-      Gimbal_Control_Struct.Pitch2.dev->data.Total_Angle_Rad;
-  RoboControl_Struct.Robo_Target_J4 =
-      Gimbal_Control_Struct.J4.dev->data.Total_Angle_Rad;
-  RoboControl_Struct.Robo_Target_J5 =
-      Gimbal_Control_Struct.J5.dev->data.Total_Angle_Rad;
-  RoboControl_Struct.Robo_Target_J6 =
-      Gimbal_Control_Struct.J6.dev->data.Total_Angle_Rad;
-  RoboControl_Struct.Robo_Target_J7 =
-      Gimbal_Control_Struct.J7.dev->data.Total_Angle_Rad;
-  RoboControl_Struct.Robo_Target_Clap =
-      Gimbal_Control_Struct.Clap.dev->data.Total_Angle_Rad;
+  uint8_t target_synced_mask = 0U;
 
   /*===| 云台 PID：rad -> rad/s -> N·m，dt 使用 s |===
    * 旧位置环增益 ×6；旧速度环增益 ×RAD_S_TO_RPM。
@@ -391,24 +639,33 @@ void Gimbal_Task(void *argument) {
    * 位置环输出限幅从 RPM 转成 rad/s；力矩输出限幅保持不变。 */
   //                                                P     I      D F
   //                                                I_MAX   O_MAX
+  /* Yaw：原速度环无 Ki，先按最保守估计加 0.50f（即使臂全伸 J≈1.18 kg·m²
+   * 附加相角损失 < 5°）。 */
   joint_init_position(&Gimbal_Control_Struct.Yaw, (4) * 6.0f, 0,
                       (10) * (6.0f * GIMBAL_PID_CONVERSION_DT), 0, 0,
                       (80) * RPM_TO_RAD_S);
-  joint_init_speed(&Gimbal_Control_Struct.Yaw, (230 * YAW_KT) * RAD_S_TO_RPM, 0,
-                   0, 0, 8000 * YAW_KT, 16000 * YAW_KT);
+  joint_init_speed(&Gimbal_Control_Struct.Yaw, (230 * YAW_KT) * RAD_S_TO_RPM,
+                   0.50f, 0, 0, 8000 * YAW_KT, 16000 * YAW_KT);
+  joint_init_limits(&Gimbal_Control_Struct.Yaw, GIMBAL_YAW_MIN_RAD,
+                    GIMBAL_YAW_MAX_RAD);
+  /* Pitch1：DM8009 经 1:2 同步带驱动（电机转角=2×关节角、力矩放大 2 倍），
+     不可按 40 N·m 额定设计：电机侧折算 J_eff≈0.144~0.384 kg·m²，现役 Kp≈4.20
+     已处 1.7~4.6 Hz， 保守增设 Ki=1.50f（相角损失 < 2°），积分限幅 8.0
+     N·m（关节侧 16 N·m），总输出限幅 18.0 N·m（关节侧 36 N·m）。 */
   joint_init_position(&Gimbal_Control_Struct.Pitch1, (3 * PITCH_KV) * 6.0f, 0,
                       (2 * PITCH_KV) * (6.0f * GIMBAL_PID_CONVERSION_DT), 0, 0,
                       (40 * PITCH_KV) * RPM_TO_RAD_S);
   joint_init_speed(&Gimbal_Control_Struct.Pitch1,
-                   (200 * PITCH_KT / PITCH_KV) * RAD_S_TO_RPM, 0, 0,
-                   (100 * PITCH_KT / PITCH_KV) * RAD_S_TO_RPM, 2000 * PITCH_KT,
-                   12000 * PITCH_KT);
+                   (200 * PITCH_KT / PITCH_KV) * RAD_S_TO_RPM, 1.50f, 0,
+                   (100 * PITCH_KT / PITCH_KV) * RAD_S_TO_RPM, 8.0f, 18.0f);
+  joint_init_limits(&Gimbal_Control_Struct.Pitch1, GIMBAL_PITCH1_MIN_RAD,
+                    GIMBAL_PITCH1_MAX_RAD);
 
-  joint_init_position(&Gimbal_Control_Struct.Pitch2, 3.0f, 0, 0, 0, 0, 2);
+  joint_init_position(&Gimbal_Control_Struct.Pitch2, 2.5f, 0, 0, 0, 0, 2);
   // kp(3) * 6.0f kd(2) * (6.0f * GIMBAL_PID_CONVERSION_DT) ki(0) * 0.0f o
   /* Ki 保留以消除模型残差；积分上限 11 N·m，合并力矩上限 40 N·m。
      54 N·m 是协议编码量程；RNEA/摩擦加入后的总请求仍受 40 N·m 约束。 */
-  joint_init_speed(&Gimbal_Control_Struct.Pitch2, 10.0f, 15.0f, 0, 0, 11.0f,
+  joint_init_speed(&Gimbal_Control_Struct.Pitch2, 10.0f, 14.0f, 0, 0, 11.0f,
                    40.0f);
   // kp(200 * PITCH_KT / PITCH_KV) * RAD_S_TO_RPM ki(0) * 0.0f kd(100 * PITCH_KT
   // / PITCH_KV) * RAD_S_TO_RPM
@@ -422,19 +679,14 @@ void Gimbal_Task(void *argument) {
   };
   joint_init_friction(&Gimbal_Control_Struct.Pitch2, &P2_friction);
   /* 单位为 rad、rad/s、rad/s²；位置范围属于减去软件零点后的控制坐标。
-   * v_max/a_max 仍是待实机验证的配置值。 */
-  const Trajectory_Limits_TypeDef P2_trajectory_limits = {
-      .a_max = 1.0f,
-      .v_max = 0.8f,
-      .q_max = 0.42f,
-      .q_min = -1.18f,
-  };
-  int pitch2_trajectory_result = -1;
-  if (Gimbal_Control_Struct.Pitch2.dev->data.Position_Initialized != 0U)
-    pitch2_trajectory_result = joint_init_trajectory(
-        &Gimbal_Control_Struct.Pitch2, &P2_trajectory_limits,
-        Gimbal_Control_Struct.Pitch2.dev->data.Total_Angle_Rad,
-        GIMBAL_CONTROL_DT);
+   * v_max/a_max 仍是待实机验证的配置值；故障硬限位在软限位外留 5° 缓冲。 */
+  joint_init_limits(&Gimbal_Control_Struct.Pitch2, GIMBAL_PITCH2_MIN_RAD,
+                    GIMBAL_PITCH2_MAX_RAD);
+  joint_init_fault_limits(&Gimbal_Control_Struct.Pitch2,
+                          GIMBAL_PITCH2_MIN_RAD - 5.0f * DEG_TO_RAD,
+                          GIMBAL_PITCH2_MAX_RAD + 5.0f * DEG_TO_RAD);
+  joint_init_trajectory(&Gimbal_Control_Struct.Pitch2, 0.8f, 1.0f,
+                        GIMBAL_CONTROL_DT);
 
   /* J4 PID/摩擦来自
    * scripts/out/j4_01_prelim/vofa_j4_03_friction.txt（J=0.012698 kg·m²）。 实测
@@ -444,7 +696,21 @@ void Gimbal_Task(void *argument) {
   joint_init_position(&Gimbal_Control_Struct.J4, 3.141593f, 0, 0, 0, 0, 2);
   // kp(6) * 6.0f kd(1) * (6.0f * GIMBAL_PID_CONVERSION_DT) ki(0) * 0.0f o
   joint_init_speed(&Gimbal_Control_Struct.J4, 0.252117f, 0.34581599f, 0, 0,
-                   1.5f, 12.5f);
+                   3.5f, MOTOR_DM_4310_T_LIMIT);
+  /* 级联惯量调度：J_Armature=0.0086 kg·m² 使 q=0 处 J_eff=0.01265 kg·m² 与
+     vofa_j4_03 辨识一致；随 J5/J6/J7 姿态按 M_44(q) 线性缩放速度环 Kp/Ki，
+     并启用速度环抗饱和，外环 Kpp 与 Kf 保持不变。 */
+  const Inertia_Sched_Params_TypeDef J4_inertia_sched = {
+      .J_Armature = 0.0086f,
+      .J_Ref = 0.0528f,
+      .Alpha_Min = 0.25f,
+      .Alpha_Max = 1.05f,
+      .Kp_Base = 1.052177f,
+      .Ki_Base = 1.443217f,
+      .Kd_Base = 0.0f,
+      .Filter_Tau_S = 0.02f,
+  };
+  joint_init_inertia_scheduling(&Gimbal_Control_Struct.J4, &J4_inertia_sched);
   // kp (200 * J4_KT) * RAD_S_TO_RPM ki(0) * 0.0f kd(80 * J4_KT) * RAD_S_TO_RPM
   joint_friction_params_t J4_friction = {
       .Fc_Nm = 0.096162f,
@@ -455,6 +721,12 @@ void Gimbal_Task(void *argument) {
       .Veps_RadS = 0.02f,
   };
   joint_init_friction(&Gimbal_Control_Struct.J4, &J4_friction);
+  joint_init_limits(&Gimbal_Control_Struct.J4, GIMBAL_J4_MIN_RAD,
+                    GIMBAL_J4_MAX_RAD);
+  joint_init_fault_limits(&Gimbal_Control_Struct.J4,
+                          GIMBAL_J4_MIN_RAD - 12.0f * DEG_TO_RAD,
+                          GIMBAL_J4_MAX_RAD + 12.0f * DEG_TO_RAD);
+  joint_init_trajectory(&Gimbal_Control_Struct.J4, 1.0f, 1.0f, GIMBAL_SLOW_DT);
 
   joint_init_position(&Gimbal_Control_Struct.J5, (6.283185f), 0, 0, 0, 0, 3);
   joint_init_speed(&Gimbal_Control_Struct.J5, (8.980116f), 24.635133, 0, 0,
@@ -468,15 +740,25 @@ void Gimbal_Task(void *argument) {
       .Veps_RadS = 0.01f,
   };
   joint_init_friction(&Gimbal_Control_Struct.J5, &J5_friction);
+  joint_init_limits(&Gimbal_Control_Struct.J5, GIMBAL_J5_MIN_RAD,
+                    GIMBAL_J5_MAX_RAD);
 
+  /* J6 / J7：原速度环无 Ki，按最保守估计补入小积分消除静差（不破坏 500 Hz
+   * 环路相位裕度）。 */
   joint_init_position(&Gimbal_Control_Struct.J6, (3) * 6.0f, 0, 0, 0, 0,
                       (20) * RPM_TO_RAD_S);
-  joint_init_speed(&Gimbal_Control_Struct.J6, (50 * J6_KT) * RAD_S_TO_RPM, 0, 0,
-                   (50 * J6_KT) * RAD_S_TO_RPM, 8000 * J6_KT, 14000 * J6_KT);
+  joint_init_speed(&Gimbal_Control_Struct.J6, (50 * J6_KT) * RAD_S_TO_RPM,
+                   0.20f, 0, (50 * J6_KT) * RAD_S_TO_RPM, 8000 * J6_KT,
+                   14000 * J6_KT);
+  joint_init_limits(&Gimbal_Control_Struct.J6, GIMBAL_J6_MIN_RAD,
+                    GIMBAL_J6_MAX_RAD);
   joint_init_position(&Gimbal_Control_Struct.J7, (7) * 6.0f, 0, 0, 0, 0,
                       (40) * RPM_TO_RAD_S);
-  joint_init_speed(&Gimbal_Control_Struct.J7, (20 * J7_KT) * RAD_S_TO_RPM, 0, 0,
-                   (10 * J7_KT) * RAD_S_TO_RPM, 500 * J7_KT, 1400 * J7_KT);
+  joint_init_speed(&Gimbal_Control_Struct.J7, (20 * J7_KT) * RAD_S_TO_RPM,
+                   0.05f, 0, (10 * J7_KT) * RAD_S_TO_RPM, 500 * J7_KT,
+                   1400 * J7_KT);
+  joint_init_limits(&Gimbal_Control_Struct.J7, GIMBAL_J7_MIN_RAD,
+                    GIMBAL_J7_MAX_RAD);
   joint_init_position(&Gimbal_Control_Struct.Clap, (5) * 6.0f, 0,
                       (50) * (6.0f * GIMBAL_PID_CONVERSION_DT), 0, 0,
                       (40) * RPM_TO_RAD_S);
@@ -484,9 +766,25 @@ void Gimbal_Task(void *argument) {
                    (0.3f * CLAP_KT) * (1000.0f * RAD_S_TO_RPM), 0,
                    (30 * CLAP_KT) * RAD_S_TO_RPM, 8000 * CLAP_KT,
                    12000 * CLAP_KT);
+  /* Clap 未设软件零偏（Zero_Offset_Rad =
+     0）：实测物理闭合止点约 91.5°、张开止点约 173.6°， 工作目标为
+     100°（闭合）与 170°（张开），软限位设在 94°~170°。 */
+  joint_init_limits(&Gimbal_Control_Struct.Clap, GIMBAL_CLAP_MIN_RAD,
+                    GIMBAL_CLAP_MAX_RAD);
+
+  /*===| 先配齐全部软限位，再用当前限幅实测角度初始化 PID 目标，避免电机猛转
+   * |===*/
+  Gimbal_Sync_Uninit_Targets(&target_synced_mask);
 
   /*===| 重力补偿参数初始化 |===*/
   Arm_FF_Init(&Gimbal_RNEA_Config, &Gimbal_RNEA_State);
+  /* Pitch1 经 1:2 同步带传动（电机角度=2×关节角度、同步带将电机力矩放大 2
+     倍）： 模型输入 q_model[1] = 0.5 * q_motor，输出前馈按 0.5
+     折算回电机轴并取消旧 0.4 经验缩放； 电机侧前馈限幅保守设为 15 N·m（对应关节
+     30 N·m，不按 40 N·m 额定设计）。 */
+  Gimbal_RNEA_Config.model_per_encoder[1] = 0.5f;
+  Gimbal_RNEA_Config.gravity_scale[1] = 1.0f;
+  Gimbal_RNEA_Config.torque_limit[1] = 15.0f;
 
 #if GIMBAL_MOTOR_TEST
   /* J4：配置、轨迹、反馈和 USB 日志均使用 SI。速度档沿用当前 P2
@@ -574,6 +872,20 @@ void Gimbal_Task(void *argument) {
   Gimbal_Test_Rig.Debounce_Time = GIMBAL_TEST_POSE_DEBOUNCE_S;
   Gimbal_Test_Rig.Stale_Time = GIMBAL_TEST_STALE_S;
 #endif
+#if GIMBAL_RNEA_TEST
+  Gimbal_RNEA_Test_Init();
+#endif
+#if defined(GIMBAL_GRAVITY_FLOAT_TEST) && GIMBAL_GRAVITY_FLOAT_TEST
+  /* 纯重力测试：关闭动态惯量/科氏补偿、J4 惯量调度、在线轨迹与 Stribeck
+   * 摩擦前馈 */
+  Gimbal_RNEA_Config.dynamic_gain = 0.0f;
+  joint_disable_inertia_scheduling(&Gimbal_Control_Struct.J4);
+  joint_disable_trajectory(&Gimbal_Control_Struct.Pitch2);
+  joint_disable_trajectory(&Gimbal_Control_Struct.J4);
+  Gimbal_Control_Struct.Pitch2.friction_enabled = 0U;
+  Gimbal_Control_Struct.J4.friction_enabled = 0U;
+  Gimbal_Control_Struct.J5.friction_enabled = 0U;
+#endif
 
   TickType_t xLastWakeTime = xTaskGetTickCount();
   const TickType_t xFrequency = pdMS_TO_TICKS(GIMBAL_CONTROL_PERIOD_MS);
@@ -581,7 +893,9 @@ void Gimbal_Task(void *argument) {
   uint8_t slow_phase = 0U;
 
   for (;;) {
+    uint32_t task_t0 = DWT->CYCCNT;
     const uint8_t slow_cycle_2 = (slow_phase == 0U);
+    const uint8_t slow_cycle_odd = (slow_phase == 1U);
     slow_phase = (uint8_t)((slow_phase + 1U) % GIMBAL_SLOW_DIVIDER);
 
 #if GIMBAL_MOTOR_TEST
@@ -590,19 +904,11 @@ void Gimbal_Task(void *argument) {
     const uint8_t test_cycle = slow_cycle_2;
 #endif
 #if GIMBAL_NORMAL_USB_LOG && !GIMBAL_MOTOR_TEST
-    Joint_Diag_Log_Begin(&s_normal_log);
+    if (slow_cycle_2)
+      Joint_Diag_Log_Begin(&s_normal_log);
 #endif
-    /* 首帧尚未到达或当前位置越限时，不静默退回无轨迹的位置控制。
-     * 后续收到范围内的位置后重试，并从该实际位置开始保持。 */
-    if (pitch2_trajectory_result != 0 &&
-        Gimbal_Control_Struct.Pitch2.dev->data.Position_Initialized != 0U) {
-      float q = Gimbal_Control_Struct.Pitch2.dev->data.Total_Angle_Rad;
-      pitch2_trajectory_result =
-          joint_init_trajectory(&Gimbal_Control_Struct.Pitch2,
-                                &P2_trajectory_limits, q, GIMBAL_CONTROL_DT);
-      if (pitch2_trajectory_result == 0)
-        RoboControl_Struct.Robo_Target_Pitch2 = q;
-    }
+    if (target_synced_mask != 0xFFU)
+      Gimbal_Sync_Uninit_Targets(&target_synced_mask);
 
     Gimbal_Control_Struct.J5.dev->data.J5_Control_Angle_Rad =
         GIMBAL_J5_LEGACY_ANGLE(
@@ -610,37 +916,40 @@ void Gimbal_Task(void *argument) {
         4.0f;
     motor_update_debug_units(&Gimbal_Control_Struct.J5.dev->data);
 
-    /*===| 得到云台控制参数 ===*/
+    /*===| 得到云台控制参数 |===*/
     Gimbal_Control_Struct.Gimbal_State = RoboControl_Struct.Gimbal_State;
 
-    //      Acc_Slow(RoboControl_Struct.Robo_Target_Yaw,
-    //      &Gimbal_Control_Struct.Yaw_Target,      30.0f,0.001f);
-    //      Acc_Slow(RoboControl_Struct.Robo_Target_Pitch1,
-    //      &Gimbal_Control_Struct.Pitch1_Target,   100.0f,0.001f);
-    //      Acc_Slow(RoboControl_Struct.Robo_Target_Pitch2,
-    //      &Gimbal_Control_Struct.Pitch2_Target,   100.0f,0.001f);
-    //		Acc_Slow(RoboControl_Struct.Robo_Target_J4,
-    //&Gimbal_Control_Struct.J4_Target,       100.0f,0.001f);
-    //		Acc_Slow(RoboControl_Struct.Robo_Target_J5,
-    //&Gimbal_Control_Struct.J5_Target,       100.0f,0.001f);
-    //		Acc_Slow(RoboControl_Struct.Robo_Target_J6,
-    //&Gimbal_Control_Struct.J6_Target,       100.0f,0.001f);
-    //		Acc_Slow(RoboControl_Struct.Robo_Target_J7,
-    //&Gimbal_Control_Struct.J7_Target,       100.0f,0.001f);
-    //		Acc_Slow(RoboControl_Struct.Robo_Target_Clap,
-    //&Gimbal_Control_Struct.Clap_Target,       200.0f,0.001f);
-
-    Gimbal_Control_Struct.Yaw_Target = RoboControl_Struct.Robo_Target_Yaw;
-    Gimbal_Control_Struct.Pitch1_Target = RoboControl_Struct.Robo_Target_Pitch1;
-    Gimbal_Control_Struct.Pitch2_Target = RoboControl_Struct.Robo_Target_Pitch2;
-    Gimbal_Control_Struct.J4_Target = RoboControl_Struct.Robo_Target_J4;
-    Gimbal_Control_Struct.J5_Target = RoboControl_Struct.Robo_Target_J5;
-    Gimbal_Control_Struct.J6_Target = RoboControl_Struct.Robo_Target_J6;
-    Gimbal_Control_Struct.J7_Target = RoboControl_Struct.Robo_Target_J7;
-    Gimbal_Control_Struct.Clap_Target = RoboControl_Struct.Robo_Target_Clap;
 #if GIMBAL_MOTOR_TEST
     /* 测试姿态在本任务内维护，遥控器正常的目标更新不会覆盖它。 */
     uint8_t test_req = Motor_Test_Prepare();
+#elif GIMBAL_RNEA_TEST
+    /* 多轴静态采数状态机与安全保护全权封装在 srv/rnea_test，直接接管 7 轴目标。
+     */
+    (void)RNEA_Test_Step(
+        &Gimbal_RNEA_Test, RoboControl_Struct.Robo_Enable != 0U,
+        (RoboControl_Struct.Robo_Enable != 0U && Remote.Mode == Remote_Mode_S));
+    Gimbal_Set_Joint_Target(&Gimbal_Control_Struct.Clap,
+                            RoboControl_Struct.Robo_Target_Clap);
+#elif defined(GIMBAL_GRAVITY_FLOAT_TEST) && GIMBAL_GRAVITY_FLOAT_TEST
+    /* 纯重力补偿漂浮测试不跟踪遥控位置目标，仅同步限幅后的当前实测位置 */
+    Gimbal_Sync_Float_Targets();
+#else
+    Gimbal_Set_Joint_Target(&Gimbal_Control_Struct.Yaw,
+                            RoboControl_Struct.Robo_Target_Yaw);
+    Gimbal_Set_Joint_Target(&Gimbal_Control_Struct.Pitch1,
+                            RoboControl_Struct.Robo_Target_Pitch1);
+    Gimbal_Set_Joint_Target(&Gimbal_Control_Struct.Pitch2,
+                            RoboControl_Struct.Robo_Target_Pitch2);
+    Gimbal_Set_Joint_Target(&Gimbal_Control_Struct.J4,
+                            RoboControl_Struct.Robo_Target_J4);
+    Gimbal_Set_Joint_Target(&Gimbal_Control_Struct.J5,
+                            RoboControl_Struct.Robo_Target_J5);
+    Gimbal_Set_Joint_Target(&Gimbal_Control_Struct.J6,
+                            RoboControl_Struct.Robo_Target_J6);
+    Gimbal_Set_Joint_Target(&Gimbal_Control_Struct.J7,
+                            RoboControl_Struct.Robo_Target_J7);
+    Gimbal_Set_Joint_Target(&Gimbal_Control_Struct.Clap,
+                            RoboControl_Struct.Robo_Target_Clap);
 #endif
 
     /*===| 得到Yaw与底盘正方向的偏移角度[-π ~ +π rad] |===*/
@@ -654,27 +963,60 @@ void Gimbal_Task(void *argument) {
           CONTROL_TWO_PI + Gimbal_Control_Struct.Yaw_Err;
     RoboControl_Struct.Yaw_Err = Gimbal_Control_Struct.Yaw_Err;
 
-    /*===| 串级PID（设备失能时 joint_calc 自己清积分）|===*/
-    joint_calc(&Gimbal_Control_Struct.Yaw, Gimbal_Control_Struct.Yaw_Target);
-    joint_calc(&Gimbal_Control_Struct.Pitch1,
-               Gimbal_Control_Struct.Pitch1_Target);
+#if !(defined(GIMBAL_GRAVITY_FLOAT_TEST) && GIMBAL_GRAVITY_FLOAT_TEST)
+    if (slow_cycle_2)
+      Gimbal_Update_Inertia_Scheduling();
+#else
+    (void)&Gimbal_Update_Inertia_Scheduling;
+#endif
+
+      /*===| 串级PID（设备失能或无首帧反馈时 joint_calc 自己清积分并置 0）|===*/
+#if defined(GIMBAL_GRAVITY_FLOAT_TEST) && GIMBAL_GRAVITY_FLOAT_TEST
+    joint_calc_gravity_float(
+        &Gimbal_Control_Struct.Yaw, Gimbal_Float_Viscous_Damping[0],
+        Gimbal_Float_Limit_Stiffness[0], Gimbal_Float_Limit_Damping[0]);
+    joint_calc_gravity_float(
+        &Gimbal_Control_Struct.Pitch1, Gimbal_Float_Viscous_Damping[1],
+        Gimbal_Float_Limit_Stiffness[1], Gimbal_Float_Limit_Damping[1]);
+    joint_calc_gravity_float(
+        &Gimbal_Control_Struct.Pitch2, Gimbal_Float_Viscous_Damping[2],
+        Gimbal_Float_Limit_Stiffness[2], Gimbal_Float_Limit_Damping[2]);
+    if (slow_cycle_2) {
+      joint_calc_gravity_float(
+          &Gimbal_Control_Struct.J4, Gimbal_Float_Viscous_Damping[3],
+          Gimbal_Float_Limit_Stiffness[3], Gimbal_Float_Limit_Damping[3]);
+      joint_calc_gravity_float(
+          &Gimbal_Control_Struct.J5, Gimbal_Float_Viscous_Damping[4],
+          Gimbal_Float_Limit_Stiffness[4], Gimbal_Float_Limit_Damping[4]);
+    }
+    if (slow_cycle_odd) {
+      joint_calc_gravity_float(
+          &Gimbal_Control_Struct.J6, Gimbal_Float_Viscous_Damping[5],
+          Gimbal_Float_Limit_Stiffness[5], Gimbal_Float_Limit_Damping[5]);
+      joint_calc_gravity_float(
+          &Gimbal_Control_Struct.J7, Gimbal_Float_Viscous_Damping[6],
+          Gimbal_Float_Limit_Stiffness[6], Gimbal_Float_Limit_Damping[6]);
+      joint_calc_gravity_float(&Gimbal_Control_Struct.Clap, 0.0f, 0.0f, 0.0f);
+    }
+#else
+    joint_calc(&Gimbal_Control_Struct.Yaw);
+    joint_calc(&Gimbal_Control_Struct.Pitch1);
     /* Pitch2 是保持关节，始终由普通位置轨迹控制。J4 的串级 PID
        在下面的 Motor_Test_Step 中刷新，避免本拍重复计算。 */
-    joint_calc_enabled(&Gimbal_Control_Struct.Pitch2,
-                       Gimbal_Control_Struct.Pitch2_Target,
-                       pitch2_trajectory_result == 0);
+    joint_calc(&Gimbal_Control_Struct.Pitch2);
     if (slow_cycle_2) {
 #if GIMBAL_MOTOR_TEST
       if (Motor_Test.Joint != &Gimbal_Control_Struct.J4)
 #endif
-        joint_calc(&Gimbal_Control_Struct.J4, Gimbal_Control_Struct.J4_Target);
-      joint_calc(&Gimbal_Control_Struct.J5, Gimbal_Control_Struct.J5_Target);
-      joint_calc(&Gimbal_Control_Struct.J6, Gimbal_Control_Struct.J6_Target);
-      joint_calc(&Gimbal_Control_Struct.J7, Gimbal_Control_Struct.J7_Target);
-      joint_calc(&Gimbal_Control_Struct.Clap,
-                 Gimbal_Control_Struct.Clap_Target);
-
-    } // 500hz
+        joint_calc(&Gimbal_Control_Struct.J4);
+      joint_calc(&Gimbal_Control_Struct.J5);
+    }
+    if (slow_cycle_odd) {
+      joint_calc(&Gimbal_Control_Struct.J6);
+      joint_calc(&Gimbal_Control_Struct.J7);
+      joint_calc(&Gimbal_Control_Struct.Clap);
+    } // 500hz（FDCAN3 奇偶拍错峰）
+#endif
 
     /*===| 重力补偿各关节电机力矩计算 |===*/
     Gimbal_Update_RNEA();
@@ -685,41 +1027,54 @@ void Gimbal_Task(void *argument) {
       Gimbal_Control_Struct.Yaw.speed_pid.Output_Max = 16000 * YAW_KT;
     }
 
-    /* 锁存 Pitch1/Pitch2 实际应用的公共前馈，日志使用相同数值。 */
-    const float pitch_smooth_start = RoboControl_Struct.Smooth_Start_K;
-    const float pitch1_gravity =
+    /* 锁存 7 轴实际应用的公共前馈（重力 + J4 线束），日志与提交使用同一数值。
+     */
+    const float ff_applied[7] = {
+        Gimbal_Control_Struct.Yaw.control_valid != 0U
+            ? Gimbal_Joint_Feedforward(0)
+            : 0.0f,
         Gimbal_Control_Struct.Pitch1.control_valid != 0U
-            ? pitch_smooth_start * Gimbal_Gravity_Feedforward(1)
-            : 0.0f;
-    const float pitch2_gravity =
+            ? Gimbal_Joint_Feedforward(1)
+            : 0.0f,
         Gimbal_Control_Struct.Pitch2.control_valid != 0U
-            ? pitch_smooth_start * Gimbal_Gravity_Feedforward(2)
-            : 0.0f;
-#if GIMBAL_NORMAL_USB_LOG && !GIMBAL_MOTOR_TEST
-    joint_diag_context_t diag = {
-        .pitch2 = &Gimbal_Control_Struct.Pitch2,
-        .pitch1 = &Gimbal_Control_Struct.Pitch1,
-        .target2 = Gimbal_Control_Struct.Pitch2_Target,
-        .target1 = Gimbal_Control_Struct.Pitch1_Target,
-        .smooth_start = pitch_smooth_start,
-        .gravity_model2 = Gimbal_RNEA_State.gravity_scaled[2],
-        .gravity_model1 = Gimbal_RNEA_State.gravity_scaled[1],
-        .gravity_applied2 = pitch2_gravity,
-        .gravity_applied1 = pitch1_gravity,
-        .other_q = {Gimbal_Control_Struct.Yaw.feedback.position,
-                    Gimbal_Control_Struct.J4.feedback.position,
-                    Gimbal_Control_Struct.J5.feedback.position,
-                    Gimbal_Control_Struct.J6.feedback.position,
-                    Gimbal_Control_Struct.J7.feedback.position},
-        .trajectory_result = pitch2_trajectory_result,
-        .robo_enabled = RoboControl_Struct.Robo_Enable,
-        .setting_zero = RoboControl_Struct.IF_Seting_Zero,
-        .gravity_enabled = Gimbal_Gravity_Feedforward_Enabled,
-        .gimbal_state = (uint8_t)Gimbal_Control_Struct.Gimbal_State,
-        .controller_source = (uint8_t)RoboControl_Struct.Controler,
+            ? Gimbal_Joint_Feedforward(2)
+            : 0.0f,
+        Gimbal_Control_Struct.J4.control_valid != 0U
+            ? Gimbal_Joint_Feedforward(3)
+            : 0.0f,
+        Gimbal_Control_Struct.J5.control_valid != 0U
+            ? Gimbal_Joint_Feedforward(4)
+            : 0.0f,
+        Gimbal_Control_Struct.J6.control_valid != 0U
+            ? Gimbal_Joint_Feedforward(5)
+            : 0.0f,
+        Gimbal_Control_Struct.J7.control_valid != 0U
+            ? Gimbal_Joint_Feedforward(6)
+            : 0.0f,
     };
+#if GIMBAL_NORMAL_USB_LOG && !GIMBAL_MOTOR_TEST
+    /* 偶数拍锁存 J4/J5 实际下发前馈，供奇数拍打包 500 Hz v4 日志使用 */
+    static float diag_ff_j4 = 0.0f;
+    static float diag_ff_j5 = 0.0f;
+    static uint8_t diag_setting_zero = 0U;
+    if (slow_cycle_2) {
+      diag_setting_zero = RoboControl_Struct.IF_Seting_Zero;
+      if (RoboControl_Struct.Robo_Enable != 0U &&
+          RoboControl_Struct.IF_Seting_Zero == 0U) {
+        diag_ff_j4 =
+            Gimbal_Control_Struct.J4.control_valid != 0U ? ff_applied[3] : 0.0f;
+        diag_ff_j5 =
+            Gimbal_Control_Struct.J5.control_valid != 0U ? ff_applied[4] : 0.0f;
+      } else {
+        diag_ff_j4 = 0.0f;
+        diag_ff_j5 = 0.0f;
+      }
+    } else if (RoboControl_Struct.IF_Seting_Zero != 0U) {
+      diag_setting_zero = 1U;
+    }
 #endif
-    /*===| Yaw/Pitch 每 1 ms；J4/J5/J6/J7/Clap 每 2 ms 下发 |===*/
+    /*===| Yaw/Pitch 每 1 ms；J4/J5 偶数拍、J6/J7/Clap 奇数拍每 2 ms 错峰下发
+     * |===*/
     if (RoboControl_Struct.IF_Seting_Zero) {
       // FDCAN2
       motor_set_zero(Gimbal_Control_Struct.Yaw.dev);
@@ -741,36 +1096,28 @@ void Gimbal_Task(void *argument) {
       RoboControl_Struct.IF_Seting_Zero = 0;
     } else if (RoboControl_Struct.Robo_Enable) {
       // FDCAN2
-      motor_set_value(
-          Gimbal_Control_Struct.Yaw.dev,
+      Gimbal_Diag_Set_Value(
+          0U, Gimbal_Control_Struct.Yaw.dev,
           Gimbal_Torque_Request(&Gimbal_Control_Struct.Yaw,
-                                RoboControl_Struct.Smooth_Start_K *
-                                    Gimbal_Control_Struct.Yaw.output,
-                                RoboControl_Struct.Smooth_Start_K *
-                                    Gimbal_Gravity_Feedforward(0)));
-      Gimbal_Pitch_Set_Value(
-          Gimbal_Control_Struct.Pitch1.dev,
+                                Gimbal_Control_Struct.Yaw.output,
+                                ff_applied[0]));
+      Gimbal_Diag_Set_Value(
+          1U, Gimbal_Control_Struct.Pitch1.dev,
           Gimbal_Torque_Request(&Gimbal_Control_Struct.Pitch1,
-                                pitch_smooth_start *
-                                    Gimbal_Control_Struct.Pitch1.output,
-                                pitch1_gravity));
-      Gimbal_Pitch_Set_Value(
-          Gimbal_Control_Struct.Pitch2.dev,
-          pitch2_trajectory_result == 0
-              ? Gimbal_Torque_Request(&Gimbal_Control_Struct.Pitch2,
-                                      pitch_smooth_start *
-                                          Gimbal_Control_Struct.Pitch2.output,
-                                      pitch2_gravity)
-              : 0.0f);
+                                Gimbal_Control_Struct.Pitch1.output,
+                                ff_applied[1]));
+      Gimbal_Diag_Set_Value(
+          2U, Gimbal_Control_Struct.Pitch2.dev,
+          Gimbal_Torque_Request(&Gimbal_Control_Struct.Pitch2,
+                                Gimbal_Control_Struct.Pitch2.output,
+                                ff_applied[2]));
 
 #if GIMBAL_MOTOR_TEST
       if (test_cycle) {
         /* J4 owns its PID and submit: run it once at its 500 Hz control rate.
          */
-        Motor_Test.Feedforward = Gimbal_Gravity_Feedforward(3) +
-                                 (Motor_Test.Joint == &Gimbal_Control_Struct.J4
-                                      ? Gimbal_J4_Harness_Feedforward()
-                                      : 0.0f);
+        Motor_Test.Feedforward =
+            Gimbal_Test_Joint_Feedforward(Motor_Test.Joint);
         Motor_Test_Step(&Motor_Test, test_req);
       }
 #endif
@@ -779,50 +1126,49 @@ void Gimbal_Task(void *argument) {
         if (Motor_Test.Joint != &Gimbal_Control_Struct.J4)
 #endif
         {
-          // FDCAN3
-          /* J4 旧寄存器 TMAX = 5：旧版超过 ±16384 原始值（±5 N·m）被驱动截住。
-             寄存器改成 10 后驱动截在 ±10 N·m，这里补截旧满量程保持一致 */
-          float j4_torque =
+          // FDCAN3 偶数拍：仅 J4 / J5（2 帧 <= 3 格硬 FIFO）
+          /* J4 寄存器 TMAX 已同步为 10 N·m，直接按 speed_pid.Output_Max (10
+           * N·m) 限幅下发 */
+          Gimbal_Diag_Set_Value(
+              3U, Gimbal_Control_Struct.J4.dev,
               Gimbal_Torque_Request(&Gimbal_Control_Struct.J4,
-                                    RoboControl_Struct.Smooth_Start_K *
-                                        Gimbal_Control_Struct.J4.output,
-                                    RoboControl_Struct.Smooth_Start_K *
-                                        (Gimbal_Gravity_Feedforward(3) +
-                                         Gimbal_J4_Harness_Feedforward()));
-          Limit_float(&j4_torque, MOTOR_DM_DJI_T_LIMIT * J4_KT,
-                      -MOTOR_DM_DJI_T_LIMIT * J4_KT);
-          motor_set_value(Gimbal_Control_Struct.J4.dev, j4_torque);
+                                    Gimbal_Control_Struct.J4.output,
+                                    ff_applied[3]));
         }
-        motor_set_value(
-            Gimbal_Control_Struct.J5.dev,
+
+        Gimbal_Diag_Set_Value(
+            4U, Gimbal_Control_Struct.J5.dev,
             Gimbal_Torque_Request(&Gimbal_Control_Struct.J5,
-                                  RoboControl_Struct.Smooth_Start_K *
-                                      Gimbal_Control_Struct.J5.output,
-                                  RoboControl_Struct.Smooth_Start_K *
-                                      Gimbal_Gravity_Feedforward(4)));
-        motor_set_value(
-            Gimbal_Control_Struct.J6.dev,
+                                  Gimbal_Control_Struct.J5.output,
+                                  ff_applied[4]));
+      }
+      if (slow_cycle_odd) {
+        // FDCAN3 奇数拍：J6 / J7 / Clap（3 帧 <= 3 格硬 FIFO）
+        Gimbal_Diag_Set_Value(
+            5U, Gimbal_Control_Struct.J6.dev,
             Gimbal_Torque_Request(&Gimbal_Control_Struct.J6,
-                                  RoboControl_Struct.Smooth_Start_K *
-                                      Gimbal_Control_Struct.J6.output,
-                                  RoboControl_Struct.Smooth_Start_K *
-                                      Gimbal_Gravity_Feedforward(5)));
-        motor_set_value(
-            Gimbal_Control_Struct.J7.dev,
-            Gimbal_Torque_Request(&Gimbal_Control_Struct.J7,
-                                  RoboControl_Struct.Smooth_Start_K *
-                                      Gimbal_Control_Struct.J7.output,
-                                  RoboControl_Struct.Smooth_Start_K *
-                                      Gimbal_Gravity_Feedforward(6)));
+                                  Gimbal_Control_Struct.J6.output,
+                                  ff_applied[5]));
+
+#if defined(GIMBAL_GRAVITY_FLOAT_TEST) && GIMBAL_GRAVITY_FLOAT_TEST
+        motor_set_value(Gimbal_Control_Struct.Clap.dev, 0.0f);
+#else
         motor_set_value(Gimbal_Control_Struct.Clap.dev,
-                        RoboControl_Struct.Smooth_Start_K *
-                            Gimbal_Control_Struct.Clap.output);
+                        Gimbal_Torque_Request(&Gimbal_Control_Struct.Clap,
+                                              Gimbal_Control_Struct.Clap.output,
+                                              0.0f));
+#endif
+        Gimbal_Diag_Set_Value(
+            6U, Gimbal_Control_Struct.J7.dev,
+            Gimbal_Torque_Request(&Gimbal_Control_Struct.J7,
+                                  Gimbal_Control_Struct.J7.output,
+                                  ff_applied[6]));
       }
     } else {
       // 失能期间也逐台发帧，保持达妙电机反馈更新
-      motor_set_value(Gimbal_Control_Struct.Yaw.dev, 0);
-      Gimbal_Pitch_Set_Value(Gimbal_Control_Struct.Pitch1.dev, 0);
-      Gimbal_Pitch_Set_Value(Gimbal_Control_Struct.Pitch2.dev, 0);
+      Gimbal_Diag_Set_Value(0U, Gimbal_Control_Struct.Yaw.dev, 0.0f);
+      Gimbal_Diag_Set_Value(1U, Gimbal_Control_Struct.Pitch1.dev, 0.0f);
+      Gimbal_Diag_Set_Value(2U, Gimbal_Control_Struct.Pitch2.dev, 0.0f);
 #if GIMBAL_MOTOR_TEST
       /* Keep disabled DUT polling at its configured period, without duplicates.
        */
@@ -835,11 +1181,14 @@ void Gimbal_Task(void *argument) {
 #if GIMBAL_MOTOR_TEST
         if (Motor_Test.Joint != &Gimbal_Control_Struct.J4)
 #endif
-          motor_set_value(Gimbal_Control_Struct.J4.dev, 0);
-        motor_set_value(Gimbal_Control_Struct.J5.dev, 0);
-        motor_set_value(Gimbal_Control_Struct.J6.dev, 0);
-        motor_set_value(Gimbal_Control_Struct.J7.dev, 0);
+          Gimbal_Diag_Set_Value(3U, Gimbal_Control_Struct.J4.dev, 0.0f);
+        Gimbal_Diag_Set_Value(4U, Gimbal_Control_Struct.J5.dev, 0.0f);
+      }
+      if (slow_cycle_odd) {
+        Gimbal_Diag_Set_Value(5U, Gimbal_Control_Struct.J6.dev, 0.0f);
+
         motor_set_value(Gimbal_Control_Struct.Clap.dev, 0);
+        Gimbal_Diag_Set_Value(6U, Gimbal_Control_Struct.J7.dev, 0.0f);
       }
     }
 
@@ -847,8 +1196,48 @@ void Gimbal_Task(void *argument) {
     if (slow_cycle_2)
       motor_commit_all(MOTOR_GROUP_GIMBAL);
 #if GIMBAL_NORMAL_USB_LOG && !GIMBAL_MOTOR_TEST
-    Joint_Diag_Log_End(&s_normal_log, &diag, Gimbal_Normal_Log_Enabled);
+    if (slow_cycle_odd) {
+      const joint_diag_context_t diag = {
+          .joints = {&Gimbal_Control_Struct.Yaw, &Gimbal_Control_Struct.Pitch1,
+                     &Gimbal_Control_Struct.Pitch2, &Gimbal_Control_Struct.J4,
+                     &Gimbal_Control_Struct.J5, &Gimbal_Control_Struct.J6,
+                     &Gimbal_Control_Struct.J7},
+          .ff_applied = {ff_applied[0], ff_applied[1], ff_applied[2],
+                         diag_ff_j4, diag_ff_j5, ff_applied[5], ff_applied[6]},
+          .robo_enabled = RoboControl_Struct.Robo_Enable,
+          .setting_zero = diag_setting_zero,
+          .gravity_enabled = Gimbal_Gravity_Feedforward_Enabled,
+          .harness_enabled = (Gimbal_J4_Harness_Feedforward_Enabled != 0U ||
+                              Gimbal_J6_Harness_Feedforward_Enabled != 0U)
+                                 ? 1U
+                                 : 0U,
+          .rnea_valid = Gimbal_RNEA_State.valid,
+          .j4_inertia_sched_enabled =
+              Gimbal_Control_Struct.J4.inertia_sched_enabled,
+      };
+      Joint_Diag_Log_End(&s_normal_log, &diag, Gimbal_Normal_Log_Enabled);
+    }
 #endif
+
+    /* 一轮任务耗时统计：DWT->CYCCNT 是 170MHz 计数器（见 main.c
+       DWT_Init(170)），差值即本周期实际执行的时钟周期数（不含下面的
+       vTaskDelayUntil 阻塞时间）。170 cycles = 1us。每 1000
+       轮更新一次平均值/最大值，清 0 重计。 */
+    {
+      uint32_t cycles = DWT->CYCCNT - task_t0;
+      float time_us = (float)cycles / 170.0f;
+
+      if (time_us > task_time_max_us)
+        task_time_max_us = time_us;
+
+      task_cycles_total += cycles;
+      if (++task_cycles_count >= 1000U) {
+        task_time_avg_us = (float)task_cycles_total / 170.0f / 1000.0f;
+        task_cycles_total = 0U;
+        task_cycles_count = 0U;
+        task_time_max_us = 0.0f;
+      }
+    }
 
     vTaskDelayUntil(&xLastWakeTime, xFrequency);
   }

@@ -27,16 +27,28 @@ void PID_Position_Calculate(PID_Struct_TypeDef *PID_Struct, float Target, float 
     /* 积分和微分均以秒为时间基准。 */
     /*===| 计算各部分输出 |===*/
     PID_Struct->K_Output =  PID_Struct->Kp * PID_Struct->Error;
-    PID_Struct->I_Output += PID_Struct->Ki * PID_Struct->Error * PID_Struct->Dt;
     PID_Struct->D_Output = PID_Struct->Dt > 0.0f
         ? PID_Struct->Kd * (PID_Struct->Error - PID_Struct->Error_Last) / PID_Struct->Dt
         : 0.0f;
     PID_Struct->F_Output =  PID_Struct->Kf * PID_Struct->Target;
-    
+
+    float next_i = PID_Struct->I_Output + PID_Struct->Ki * PID_Struct->Error * PID_Struct->Dt;
+
 	/*===| 积分输出限幅 |===*/
-	if(PID_Struct->I_Output >  PID_Struct->I_Output_Max && PID_Struct->I_Output_Max != 0)	PID_Struct->I_Output =  PID_Struct->I_Output_Max;
-	if(PID_Struct->I_Output < -PID_Struct->I_Output_Max && PID_Struct->I_Output_Max != 0)	PID_Struct->I_Output = -PID_Struct->I_Output_Max;
-    
+	if(next_i >  PID_Struct->I_Output_Max && PID_Struct->I_Output_Max != 0)	next_i =  PID_Struct->I_Output_Max;
+	if(next_i < -PID_Struct->I_Output_Max && PID_Struct->I_Output_Max != 0)	next_i = -PID_Struct->I_Output_Max;
+
+    /* 条件积分抗饱和：总输出已在同方向饱和时停止积分累积，误差反向时允许退饱和 */
+    if (PID_Struct->Anti_Windup != 0U && PID_Struct->Output_Max >= 0.0f) {
+      float raw_with_next_i = PID_Struct->K_Output + next_i + PID_Struct->D_Output + PID_Struct->F_Output;
+      float delta_i = next_i - PID_Struct->I_Output;
+      if ((raw_with_next_i > PID_Struct->Output_Max && delta_i > 0.0f) ||
+          (raw_with_next_i < -PID_Struct->Output_Max && delta_i < 0.0f)) {
+        next_i = PID_Struct->I_Output;
+      }
+    }
+    PID_Struct->I_Output = next_i;
+
 	/*===| 计算总输出 |===*/
 	PID_Struct->Output = PID_Struct->K_Output + PID_Struct->I_Output + PID_Struct->D_Output + PID_Struct->F_Output;
     
@@ -91,5 +103,12 @@ void PID_Init(PID_Struct_TypeDef *PID_Struct, float Kp, float Ki, float Kd, floa
     PID_Struct->I_Output_Max = I_Output_Max;
     PID_Struct->Output_Max = Output_Max;
     PID_Struct->Targer_LowPass_K = 1;
+    PID_Struct->Anti_Windup = 0U;
+}
+
+void PID_Set_AntiWindup(PID_Struct_TypeDef *PID_Struct, uint8_t enabled)
+{
+    if (PID_Struct != NULL)
+        PID_Struct->Anti_Windup = (enabled != 0U) ? 1U : 0U;
 }
 

@@ -57,9 +57,10 @@
    达妙侧用具体型号：q/v/t 量程等于电机寄存器（Motor_DMAIAO_Type.h），
    set_value 收 N·m，data->Torque 也是 N·m。Chassis.c / Gimbal.c 的 PID 参数
    按 MOTOR_DM_DJI_K_X 从旧工程整定值换算过来，输出和用 DM_DJI 时一致。
-   Motor_DM_read 寄存器读写工具：Motor_DM_read.h 的 MOTOR_DM_READ_MODE = 1 时，下面云台组里
-   的达妙行自动挂到 MOTOR_TYPE_DM_READ（用 GIMBAL_DM 包一层），其余设备不变；
-   正常模式下 GIMBAL_DM(x) 就是 x。底盘达妙（8009P）不在工具范围内。*/
+   Motor_DM_read 寄存器读写工具：Motor_DM_read.h 的 MOTOR_DM_READ_MODE = 1
+   时，下面云台组里 的达妙行自动挂到 MOTOR_TYPE_DM_READ（用 GIMBAL_DM
+   包一层），其余设备不变； 正常模式下 GIMBAL_DM(x) 就是
+   x。底盘达妙（8009P）不在工具范围内。*/
 #if MOTOR_DM_READ_MODE
 #define GIMBAL_DM(type) MOTOR_TYPE_DM_READ
 #else
@@ -103,14 +104,16 @@ motor_device_t g_motor_devices[] = {
     {"camera_x", MOTOR_TYPE_DJI_LEGACY, MOTOR_GROUP_GIMBAL, &Camera_X_CAN,
      Gimbal_Camera_X_Send_CAN_ID, Gimbal_Camera_X_Feedback_CAN_ID},
     {"gimbal_j4", GIMBAL_DM(MOTOR_TYPE_DM_4310), MOTOR_GROUP_GIMBAL,
-     &Gimbal_J4_CAN, Gimbal_J4_Send_CAN_ID, Gimbal_J4_Feedback_CAN_ID},
+     &Gimbal_J4_CAN, Gimbal_J4_Send_CAN_ID, Gimbal_J4_Feedback_CAN_ID,
+     .data = {.Zero_Offset_Rad = -0.5235f}},
     {"gimbal_j5", GIMBAL_DM(MOTOR_TYPE_DM_4340), MOTOR_GROUP_GIMBAL,
      &Gimbal_J5_CAN, Gimbal_J5_Send_CAN_ID, Gimbal_J5_Feedback_CAN_ID},
     {"gimbal_j6", GIMBAL_DM(MOTOR_TYPE_DM_4310), MOTOR_GROUP_GIMBAL,
-     &Gimbal_J6_CAN, Gimbal_J6_Send_CAN_ID, Gimbal_J6_Feedback_CAN_ID},
+     &Gimbal_J6_CAN, Gimbal_J6_Send_CAN_ID, Gimbal_J6_Feedback_CAN_ID,
+     .data = {.Zero_Offset_Rad = 1.8849f}},
     {"gimbal_j7", MOTOR_TYPE_LK_MG4010E, MOTOR_GROUP_GIMBAL, &Gimbal_J7_CAN,
      Gimbal_J7_Send_CAN_ID, Gimbal_J7_Feedback_CAN_ID,
-     .data = {.Zero_Offset_Rad = 3.0f}},
+     .data = {.Zero_Offset_Rad = 3.16f}},
     {"gimbal_clap", GIMBAL_DM(MOTOR_TYPE_DM_3507), MOTOR_GROUP_GIMBAL,
      &Gimbal_Clap_CAN, Gimbal_Clap_Send_CAN_ID, Gimbal_Clap_Feedback_CAN_ID},
 };

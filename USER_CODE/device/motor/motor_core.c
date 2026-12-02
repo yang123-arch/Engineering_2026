@@ -74,6 +74,8 @@ int motor_device_register(motor_device_t *dev, uint16_t count) {
     d->output = 0.0f;
     d->feedback_count = 0U;
     d->feedback_cycle = 0U;
+    d->online_rx_ping = 0U;
+    d->recovering = 0U;
     d->next = NULL;
 
     if (s_device_tail == NULL) {
@@ -193,7 +195,9 @@ int motor_receive(FDCAN_HandleTypeDef *hfdcan, uint16_t id,
     if (dev->rx_id != id)
       continue;
     if (dev->ops == NULL || dev->ops->storage_data == NULL)
-      return -1;
+      continue;
+    if (dev->ops->match_rx != NULL && dev->ops->match_rx(dev, data) == 0)
+      continue;
 
     /* If_Online 由驱动按协议置位，这里不能无条件置 1：达妙失能/报故障时
        照样回帧，框架一覆盖就永远判不出失联，恢复流程也就不会触发 */
@@ -201,6 +205,8 @@ int motor_receive(FDCAN_HandleTypeDef *hfdcan, uint16_t id,
     dev->ops->storage_data(dev, data);
     dev->feedback_cycle = rx_cycle;
     dev->feedback_count++;
+    if (dev->data.If_Online != 0U)
+      dev->online_rx_ping = 1U;
     return 0;
   }
 

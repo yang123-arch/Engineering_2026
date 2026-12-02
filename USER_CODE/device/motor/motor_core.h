@@ -94,8 +94,10 @@ typedef struct {
   float Total_Angle_Speed_RPM;      // 由总角度差分得到的转速[RPM]
   float Total_Angle_Speed_RPM_Last; // 上一次差分转速[RPM]
   uint32_t Total_Angle_DWT_Count;   // 差分转速用的 DWT 计数
-  float Torque;                     // 力矩
-  int8_t Temperature;               // 温度[°C]
+  float Torque;                     // 力矩反馈值（达妙单机/N·m型号为 N·m，达妙一拖四为 A，LEGACY 为原始值）
+  int8_t Temperature;               // 温度 / MOS 温度 [°C]（达妙 D[6]=T_MOS）
+  int8_t Rotor_Temperature;         // 转子温度 [°C]（达妙 D[7]=T_Rotor）
+  uint8_t Motor_ID;                 // 反馈报文电机 ID 低 4 位（达妙 D[0] & 0x0F）
   uint8_t Error;                    // 驱动状态码（含义见各驱动头文件）
   volatile uint8_t If_Online;       // 在线标志：驱动收到有效反馈置 1
   float Angle_Offset_Camera;
@@ -183,6 +185,9 @@ typedef struct {
 
   /*--- 控制值：换算 + 暂存（单机驱动在此直接发包）---*/
   int (*set_value)(struct motor_device_t *dev, float value);
+
+  /*--- 反馈匹配（可选；NULL 表示仅按 (hfdcan, rx_id) 匹配；共享 MST_ID=0 等场景用载荷区分）---*/
+  int (*match_rx)(const struct motor_device_t *dev, const uint8_t *data);
 } motor_ops_t;
 
 /*===| 三、设备 |===*/
@@ -227,6 +232,8 @@ typedef struct motor_device_t {
 
   volatile uint32_t feedback_count; // 成功解码的反馈帧数，用于检查采样是否新鲜
   volatile uint32_t feedback_cycle; // RX 入口 DWT 周期；与反馈快照一起读取，不是指令应答号
+  volatile uint8_t online_rx_ping;  // 供 error_core 一次性消费的收帧心跳，避免清零 data.If_Online
+  volatile uint8_t recovering;      // 1 = error_core 已进入失联恢复，未走完前暂停单通道控制帧下发
 
   motor_data_t data; // 本设备的反馈数据
 } motor_device_t;
@@ -296,7 +303,7 @@ int motor_device_register(motor_device_t *dev, uint16_t count);
 int motor_driver_match(void);
 
 /**
- * @brief  反馈分发：供 FDCAN 接收中断调用，按 (hfdcan, rx_id) 找到设备并解包
+ * @brief  反馈分发：供 FDCAN 接收中断调用，按 (hfdcan, rx_id) 及可选 match_rx 找到设备并解包
  * @return 0 找到设备，-1 无对应设备 / 无解析函数
  */
 int motor_receive(FDCAN_HandleTypeDef *hfdcan, uint16_t id,

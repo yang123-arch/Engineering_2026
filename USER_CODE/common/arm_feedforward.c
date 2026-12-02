@@ -13,12 +13,9 @@ void Arm_FF_Init(arm_ff_config_t *config, arm_ff_state_t *state) {
   const arm_ff_config_t defaults = {
       .model_encoder_zero = {0},
       .model_per_encoder = {1, 1, 1, 1, 1, 1, 1},
-      /* Partial gravity compensation, NOT identified inertial parameters.
-       * error_4/5: Pitch1 is posture-dependent; Pitch2 needs ~1.5 at supported
-       * holds. See scripts/out/pitch2_error_4_5_rnea/report.md for residuals.
-       * No torque evidence for the other five axes: retain model factor 1.
-       */
-      .gravity_scale = {1.0f, 0.4f, 1.5f, 1.0f, 1.0f, 1.0f, 1.0f},
+      /* 已切换为基于 v1_1v1_2_static_calib.urdf 辨识得到的物理一致性刚体模型，
+       * 全部 7 轴默认重力缩放恢复为 1.0f（Pitch1 1:2 同步带比例在 Gimbal.c 单独配置）。 */
+      .gravity_scale = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f},
       .torque_limit = {20.0f, 20.0f, 20.0f, 5.0f, 8.0f, 2.0f, 1.0f},
       .dynamic_gain = 0.0f,
       .engage_time_s = 0.5f,

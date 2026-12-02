@@ -55,12 +55,6 @@ Chassis_StructTypeDef Chassis = {
    MOTOR_DM_DJI_K_T）；8009P 的 VMAX 仍是 30，速度读数不变 */
 #define LEG_KT MOTOR_DM_DJI_K_T(54.0f)
 
-/* Chassis_Task 一轮执行耗时统计（不含 vTaskDelayUntil 阻塞时间） */
-/* volatile uint32_t task_cycles_total = 0;
-volatile uint32_t task_cycles_count = 0;
-volatile float task_time_avg_us = 0.0f;
-volatile float task_time_max_us = 0.0f; */
-
 /* 达妙寄存器读取模式（Motor_DM_read.h 的 MOTOR_DM_READ_MODE）下停用底盘控制，
    由 app_freertos.c 的弱定义空任务顶上 */
 /* 腿 1 扫频测试（Chassis.h 的 LEG_CHIRP_TEST）时换成文件末尾的测试任务 */
@@ -70,8 +64,10 @@ volatile float task_time_max_us = 0.0f; */
  * @brief 底盘任务
  */
 void Chassis_Task(void *argument) {
+  (void)argument;
   osDelay(1000);
 
+#if 0
   /* 反馈数据简写：设备在 g_motor_devices[] 里，地址不会变 */
   Motor_Data_StructTypeDef *wheel[4];
   for (uint8_t i = 0; i < 4; i++)
@@ -108,11 +104,13 @@ void Chassis_Task(void *argument) {
 
   cam_x->Camera_Offset_Rad = cam_x->Total_Angle_Rad / 1.0f;
   cam_y->Camera_Offset_Rad = cam_y->Total_Angle_Rad / 36.0f;
+#endif
 
   TickType_t xLastWakeTime = xTaskGetTickCount();
   const TickType_t xFrequency = pdMS_TO_TICKS(4); /* 250Hz，每轮更新全部电机 */
 
   for (;;) {
+#if 0
     uint32_t task_t0 = DWT->CYCCNT;
 
     /*===| 得到Yaw偏移弧度，用于相对云台全向移动 |===*/
@@ -229,17 +227,26 @@ void Chassis_Task(void *argument) {
         (Chassis_A_Distance + Chassis_B_Distance) * Chassis.Wz_Set;
 
     /*===| PID计算得到每个电机的输出（设备失能时 joint_calc 自己清积分）|===*/
-    for (uint8_t i = 0; i < 4; i++)
-      joint_calc(&Chassis.Wheel[i],
-                 Chassis.MotorID_SpeedSet[i] / Chassis_RadS_to_m_s);
+    for (uint8_t i = 0; i < 4; i++) {
+      Chassis.Wheel[i].q_target =
+          Chassis.MotorID_SpeedSet[i] / Chassis_RadS_to_m_s;
+      joint_calc(&Chassis.Wheel[i]);
+    }
 
-    joint_calc_enabled(&Chassis.Leg[0], Chassis.Leg_Angle_Target,
-                       RoboControl_Struct.If_Enable_Leg);
-    joint_calc_enabled(&Chassis.Leg[1], -Chassis.Leg_Angle_Target,
-                       RoboControl_Struct.If_Enable_Leg);
+    if (RoboControl_Struct.If_Enable_Leg != 0U) {
+      Chassis.Leg[0].q_target = Chassis.Leg_Angle_Target;
+      Chassis.Leg[1].q_target = -Chassis.Leg_Angle_Target;
+      joint_calc(&Chassis.Leg[0]);
+      joint_calc(&Chassis.Leg[1]);
+    } else {
+      joint_reset(&Chassis.Leg[0]);
+      joint_reset(&Chassis.Leg[1]);
+    }
 
-    joint_calc(&Chassis.Camera_Y, Chassis.Camera_Y_Target);
-    joint_calc(&Chassis.Camera_X, Chassis.Camera_X_Target);
+    Chassis.Camera_Y.q_target = Chassis.Camera_Y_Target;
+    Chassis.Camera_X.q_target = Chassis.Camera_X_Target;
+    joint_calc(&Chassis.Camera_Y);
+    joint_calc(&Chassis.Camera_X);
 
     /*===| 冲刺模式减少前轮输出 |===*/
     if (RoboControl_Struct.Chassis_State == Chassis_DASH) {
@@ -282,44 +289,29 @@ void Chassis_Task(void *argument) {
       osDelay(100);
       RoboControl_Struct.IF_Seting_Zero = 0;
     } else {
-      /* 云台调试期间，轮电机和腿电机保持当前固定 0 输出的设置 */
+#endif
+      /* 云台调试期间，轮电机、腿电机和相机电机保持固定 0 输出 */
       for (uint8_t i = 0; i < 4; i++)
         motor_set_value(Chassis.Wheel[i].dev, 0);
       motor_set_value(Chassis.Leg[0].dev, 0.0f);
       motor_set_value(Chassis.Leg[1].dev, 0.0f);
 
+#if 0
       if (RoboControl_Struct.Robo_Enable) {
         Motor_DJI_SendCurrent(&Camera_Y_CAN, Gimbal_Camera_Y_Send_CAN_ID,
                               Chassis.Camera_Y.output, 0, 0, 0);
         motor_set_value(Chassis.Camera_X.dev, Chassis.Camera_X.output);
       } else {
+#endif
         Motor_DJI_SendCurrent(&Camera_Y_CAN, Gimbal_Camera_Y_Send_CAN_ID, 0, 0,
                               0, 0);
         motor_set_value(Chassis.Camera_X.dev, 0);
+#if 0
       }
     }
+#endif
 
     motor_commit_all(MOTOR_GROUP_CHASSIS);
-
-    /* 一轮任务耗时统计：DWT->CYCCNT 是 170MHz 计数器（见 main.c
-       DWT_Init(170)）， 差值即本周期实际执行的时钟周期数（不含下面的
-       vTaskDelayUntil 阻塞时间）。 170 cycles = 1us。每 1000
-       轮更新一次平均值/最大值，清 0 重计。 */
-    /* {
-      uint32_t cycles = DWT->CYCCNT - task_t0;
-      float time_us = (float)cycles / 170.0f;
-
-      if (time_us > task_time_max_us)
-        task_time_max_us = time_us;
-
-      task_cycles_total += cycles;
-      if (++task_cycles_count >= 1000U) {
-        task_time_avg_us = (float)task_cycles_total / 170.0f / 1000.0f;
-        task_cycles_total = 0U;
-        task_cycles_count = 0U;
-        task_time_max_us = 0.0f;
-      }
-    } */
 
     vTaskDelayUntil(&xLastWakeTime, xFrequency);
   }

@@ -5,6 +5,7 @@ PRIVATE
     chirp_pid_test.c
     joint_calc.c
     joint_diag_log.c
+    
 PUBLIC
     FILE_SET HEADERS
     BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}
@@ -13,6 +14,7 @@ PUBLIC
         joint_calc.h
         joint_diag_log.h
         joint_diag_channels.def
+       
 )
 
 # 中间层：PID、扫频来自 common，电机设备来自 device，USB 发送来自 hal

@@ -16,6 +16,7 @@ target_link_libraries(int PUBLIC
     stm32cubemx
     device
     srv
+    hal
     common
 )
 

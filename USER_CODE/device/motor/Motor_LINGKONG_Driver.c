@@ -125,10 +125,10 @@ typedef enum {
  *        （会被 error_core 的轮询一次性清零）
  */
 typedef struct {
-  uint8_t state;    // lk_recover_state_t
-  uint8_t fail;     // 连续失败次数（到 RETRY_MAX 后饱和）
-  uint32_t rx_snap; // 发使能时的回码计数快照
-  uint64_t t0_us;   // 当前阶段起始时间[us]
+  volatile uint8_t state; // lk_recover_state_t（跨任务供 set_value 判恢复态）
+  uint8_t fail;           // 连续失败次数（到 RETRY_MAX 后饱和）
+  uint32_t rx_snap;       // 发使能时的回码计数快照
+  uint64_t t0_us;         // 当前阶段起始时间[us]
 } lk_recover_t;
 
 typedef struct {
@@ -171,13 +171,35 @@ static int Motor_LK_Ops_Clear(motor_device_t *dev) {
   return 0;
 }
 
+static inline uint8_t lk_tx_blocked_by_recover(const motor_device_t *dev,
+                                               const lk_ctx_t *ctx) {
+  if (ctx->recover.state != (uint8_t)LK_RECOVER_IDLE)
+    return 1U;
+  if (dev->enabled != 0U && dev->recovering != 0U)
+    return 1U;
+  return 0U;
+}
+
 /**
  * @brief 单通道提交：按本型号限幅后直接发转矩电流帧（无需等待 commit_all）
+ * @note  失联恢复期间暂停下发 0xA1，避免与 0x9B/0x88 或同 ID 0x147
+ *        回码并发撞帧，同时保持 30ms 退避静默期不被控制任务刷屏击穿
  */
 static int Motor_LK_Ops_SetValue(motor_device_t *dev, float value) {
   lk_ctx_t *ctx = (lk_ctx_t *)dev->ctx;
   if (ctx == NULL)
     return -1;
+
+  if (lk_tx_blocked_by_recover(dev, ctx) != 0U) {
+    dev->output = 0.0f;
+    return -1;
+  }
+
+  if (dev->enabled == 0U) {
+    dev->output = 0.0f;
+    Motor_LK_SendCurrent(dev->hfdcan, dev->tx_id, 0);
+    return 0;
+  }
 
   /* 按本型号限幅并回写为"实际下发值"（单位同入参），再换成 int16 原始值 */
   float i_max = ctx->current_max;

@@ -228,6 +228,10 @@ void Motor_DJI_CommitAll(void) {
 static void Motor_DJI_Ops_StorageData(motor_device_t *dev,
                                       const uint8_t *data) {
   Motor_DJI_Storage_Data((uint8_t *)data, &dev->data);
+  /* 力矩型型号（3508/6020）将反馈电流原始值同步折算为与 set_value 一致的 [N·m] */
+  dji_dev_ctx_t *ctx = (dji_dev_ctx_t *)dev->ctx;
+  if (ctx != NULL && dev->output_is_torque_nm != 0U && ctx->torque_max > 0.0f)
+    dev->data.Torque *= ctx->torque_max / (float)MOTOR_DJI_CURRENT_MAX;
 }
 
 /**

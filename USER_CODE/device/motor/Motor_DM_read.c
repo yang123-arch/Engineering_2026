@@ -208,6 +208,18 @@ static void Motor_DM_Read_Ops_StorageData(motor_device_t *dev,
   }
 }
 
+static int Motor_DM_Read_Ops_MatchRx(const motor_device_t *dev,
+                                     const uint8_t *data) {
+  if (dev == NULL || data == NULL)
+    return 0;
+  return (data[0] == (uint8_t)(dev->tx_id & 0xFFU) &&
+          data[1] == (uint8_t)(dev->tx_id >> 8) &&
+          (data[2] == DM_READ_PARAM_CMD || data[2] == DM_WRITE_PARAM_CMD ||
+           data[2] == DM_SAVE_PARAM_CMD))
+             ? 1
+             : 0;
+}
+
 static const motor_ops_t s_dm_read_ops = {
     .enable = NULL,
     .disable = NULL,
@@ -216,6 +228,7 @@ static const motor_ops_t s_dm_read_ops = {
     .recover = NULL,
     .storage_data = Motor_DM_Read_Ops_StorageData,
     .set_value = Motor_DM_Read_Ops_SetValue,
+    .match_rx = Motor_DM_Read_Ops_MatchRx,
 };
 
 static int Motor_DM_Read_Probe(motor_device_t *dev) {

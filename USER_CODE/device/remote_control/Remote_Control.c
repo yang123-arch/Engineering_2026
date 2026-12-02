@@ -179,7 +179,7 @@ void Remote_GetData_SBUS(uint8_t *DataBuff) {
   Remote.Pause = 0;
   Remote.Custom_L = (s2 == 2) ? 1 : 0;
   Remote.Custom_R = 0;
-  Remote.Trigger = (s2 == 3) ? 1 : 0;
+  Remote.Trigger = (s2 == 1) ? 1 : 0;
 
   Remote.Mouse_Vx = mouse_x / 32.0f;
   Remote.Mouse_Vy = mouse_y / 32.0f;

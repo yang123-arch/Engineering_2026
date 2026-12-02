@@ -19,10 +19,9 @@
 #define MOTOR_DM_4005_Q_LIMIT 3.1415926f
 #define MOTOR_DM_4005_V_LIMIT 30.0f
 #define MOTOR_DM_4005_T_LIMIT 3.0f
-/* 云台电机的 VMAX 寄存器（0x16）统一降到 10 rad/s：12 位速度反馈的量化格距
-   是 2*VMAX/4095（45 → 0.022 rad/s，10 → 0.0049 rad/s），匹配测试最高 1 rad/s。
-   写寄存器的流程见 Motor_DM_read.h 的 Motor_DM_Cap_VMax；寄存器和下面的宏必须
-   同步，只改宏不改寄存器（或反过来）都会让解码比例错。 */
+/* 云台各达妙电机寄存器已同步完成（VMAX 统一为 10 rad/s，4310 J4/J6 TMAX 统一为 10 N·m）。
+   12 位速度反馈的量化格距是 2*VMAX/4095（45 → 0.022 rad/s，10 → 0.0049 rad/s），
+   匹配测试最高 1 rad/s；寄存器和下面的宏保持一致。 */
 /* 3507（gimbal_clap 读出） */
 #define MOTOR_DM_3507_Q_LIMIT 3.141593f
 #define MOTOR_DM_3507_V_LIMIT 10.0f
@@ -44,8 +43,7 @@
 #define MOTOR_DM_4340_Q_LIMIT 12.5f
 #define MOTOR_DM_4340_V_LIMIT 10.0f
 #define MOTOR_DM_4340_T_LIMIT 28.0f
-/* 4310（gimbal_j4 / j6）。读出时 J6 的 TMAX 是 10，J4 是 5；
-   统一定为 10，J4 的寄存器要同步改成 10 */
+/* 4310（gimbal_j4 / j6）。J4/J6 寄存器 TMAX 已同步统一为 10 N·m */
 #define MOTOR_DM_4310_Q_LIMIT 3.141593f
 #define MOTOR_DM_4310_V_LIMIT 10.0f
 #define MOTOR_DM_4310_T_LIMIT 10.0f

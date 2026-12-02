@@ -12,28 +12,23 @@
 #include "Aim.h"
 #include "Buzzer_init.h"
 #include "INS.h"
+#include "Motor_DM_read.h"
 #include "Remote_Control.h"
 #include "SuperCap_Driver.h"
-#include "Motor_DM_read.h"
 #include "math.h"
 #include "motor_init.h"
 
-/* 以下已标定姿态/限位仍以旧零点下的角度[deg]记录，统一转换到软件零点坐标。
- * 使用各电机当前配置，避免在姿态表中重复写死零点数值；速度和角度增量不偏移。 */
-static float Robo_Pitch1_Angle_Rad(float raw_angle_deg) {
-  return raw_angle_deg * DEG_TO_RAD -
-         Gimbal_Control_Struct.Pitch1.dev->data.Zero_Offset_Rad;
+static float Robo_Clap_Angle_Rad(void) {
+  return Gimbal_Control_Struct.Clap.dev->data.Total_Angle_Rad;
 }
 
-static float Robo_Pitch2_Angle_Rad(float raw_angle_deg) {
-  return raw_angle_deg * DEG_TO_RAD -
-         Gimbal_Control_Struct.Pitch2.dev->data.Zero_Offset_Rad;
+static void Robo_Clap_Set_Open(uint8_t open) {
+  RoboControl_Struct.clap_flag = open != 0U ? 1U : 0U;
+  RoboControl_Struct.Robo_Target_Clap =
+      open != 0U ? GIMBAL_CLAP_OPEN_RAD : GIMBAL_CLAP_CLOSE_RAD;
 }
 
-static float Robo_J7_Angle_Rad(float raw_angle_deg) {
-  return raw_angle_deg * DEG_TO_RAD -
-         Gimbal_Control_Struct.J7.dev->data.Zero_Offset_Rad;
-}
+static void Robo_Limit_Arm_Targets(void);
 
 uint16_t robo_stop = 0;
 
@@ -70,6 +65,7 @@ uint32_t Robo_Task_DWT_Count;
 float Robo_Task_Dt;
 
 /* Remote is updated directly by the legacy UART idle receive callback. */
+volatile uint32_t Remote_Task_DWT_Count = 0;
 void Remote_Rx_Task(void *argument) {
   /*===| 默认模块状态 |===*/
   RoboControl_Struct.Chassis_State = Chassis_STATIC;
@@ -81,12 +77,33 @@ void Remote_Rx_Task(void *argument) {
   RoboControl_Struct.En_MODE_Flag_3 = 0;
   RoboControl_Struct.number = 50;
   RoboControl_Struct.Robo_Target_Camera_X = (0) * DEG_TO_RAD;
+  RoboControl_Struct.Robo_Target_Yaw = (0.0f) * DEG_TO_RAD;
+  RoboControl_Struct.Robo_Target_Pitch1 = (0.0f) * DEG_TO_RAD;
+  RoboControl_Struct.Robo_Target_Pitch2 = (0.0f) * DEG_TO_RAD;
+  RoboControl_Struct.Robo_Target_J4 = (0.0f) * DEG_TO_RAD;
+  RoboControl_Struct.Robo_Target_J5 = (0.0f) * DEG_TO_RAD;
+  RoboControl_Struct.Robo_Target_J6 = (0.0f) * DEG_TO_RAD;
+  RoboControl_Struct.Robo_Target_J7 = (0.0f) * DEG_TO_RAD;
+  RoboControl_Struct.Robo_Target_Clap = GIMBAL_CLAP_OPEN_RAD;
+  RoboControl_Struct.Robo_Target_Yaw_Last = RoboControl_Struct.Robo_Target_Yaw;
+  RoboControl_Struct.Robo_Target_Pitch1_Last =
+      RoboControl_Struct.Robo_Target_Pitch1;
+  RoboControl_Struct.Robo_Target_Pitch2_Last =
+      RoboControl_Struct.Robo_Target_Pitch2;
+  RoboControl_Struct.Robo_Target_J4_Last = RoboControl_Struct.Robo_Target_J4;
+  RoboControl_Struct.Robo_Target_J5_Last = RoboControl_Struct.Robo_Target_J5;
+  RoboControl_Struct.Robo_Target_J6_Last = RoboControl_Struct.Robo_Target_J6;
+  RoboControl_Struct.Robo_Target_J7_Last = RoboControl_Struct.Robo_Target_J7;
+  RoboControl_Struct.Robo_Target_Clap_Last =
+      RoboControl_Struct.Robo_Target_Clap;
+
   //	RoboControl_Struct.Robo_Target_Camera_Y = (24) * DEG_TO_RAD;
   Referee_Data_Init();
   for (;;) {
     Robo_Task_Dt = DWT_GetDeltaT(&Robo_Task_DWT_Count);
     Gimbal_Control_Struct.J5.dev->data.J5_Control_Angle_Rad =
-        GIMBAL_J5_LEGACY_ANGLE(Gimbal_Control_Struct.J5.dev->data.Total_Angle_Rad) *
+        GIMBAL_J5_LEGACY_ANGLE(
+            Gimbal_Control_Struct.J5.dev->data.Total_Angle_Rad) *
         4.0f;
     motor_update_debug_units(&Gimbal_Control_Struct.J5.dev->data);
 
@@ -171,7 +188,8 @@ void Remote_Rx_Task(void *argument) {
           0.01f * (float)CustomerData.Angle[3] * (DEG_TO_RAD / 100.0f) +
           (1 - 0.01f) * RoboControl_Struct.CustomerData_Last_Angle[3];
       RoboControl_Struct.Robo_Target_J5 =
-          0.01f * (float)CustomerData.Angle[4] * ((DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO) / 100.0f) +
+          0.01f * (float)CustomerData.Angle[4] *
+              ((DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO) / 100.0f) +
           (1 - 0.01f) * RoboControl_Struct.CustomerData_Last_Angle[4];
       RoboControl_Struct.Robo_Target_J6 =
           0.01f * (float)CustomerData.Angle[5] * (DEG_TO_RAD / 100.0f) +
@@ -180,8 +198,9 @@ void Remote_Rx_Task(void *argument) {
           0.01f * (float)CustomerData.Angle[6] * (DEG_TO_RAD / 100.0f) +
           (1 - 0.01f) * RoboControl_Struct.CustomerData_Last_Angle[6];
 
-      /* 自定义控制器滤波历史保留在旧坐标；下面完成 Pitch1 两倍映射后，
-       * 再统一减软件零点，避免历史重复偏移或把零点也乘以 2。 */
+      /* 自定义控制器滤波历史保留在原始协议坐标；下面完成 Pitch1 两倍映射后，
+       * 仅 Pitch1/Pitch2 按各自新零点（-0.8724/-0.4215 rad）做常偏置换算，
+       * 避免历史重复偏移或把零点也乘以 2；J4/J6/J7 直接按新零点使用。 */
       RoboControl_Struct.CustomerData_Last_Angle[0] =
           RoboControl_Struct.Robo_Target_Yaw;
       RoboControl_Struct.CustomerData_Last_Angle[1] =
@@ -280,7 +299,8 @@ void Remote_Rx_Task(void *argument) {
           //= 24;
           RoboControl_Struct.Joy_MODE_Flag = 0;
         } else if (RoboControl_Struct.Joy_MODE_Flag == 0) {
-          RoboControl_Struct.Robo_Target_Camera_X -= (Robo_Task_Dt * 100.0f * CustomerData.Joy_X) * DEG_TO_RAD;
+          RoboControl_Struct.Robo_Target_Camera_X -=
+              (Robo_Task_Dt * 100.0f * CustomerData.Joy_X) * DEG_TO_RAD;
           //					RoboControl_Struct.Robo_Target_Camera_Y
           //+= Robo_Task_Dt * 100.0f * CustomerData.Joy_Y;
         }
@@ -288,51 +308,32 @@ void Remote_Rx_Task(void *argument) {
         RoboControl_Struct.Joy_MODE_Flag = 1;
       }
       RoboControl_Struct.Robo_Target_Pitch1 =
-          2.0f * RoboControl_Struct.Robo_Target_Pitch1 -
-          Gimbal_Control_Struct.Pitch1.dev->data.Zero_Offset_Rad;
-      RoboControl_Struct.Robo_Target_Pitch2 -=
-          Gimbal_Control_Struct.Pitch2.dev->data.Zero_Offset_Rad;
-      RoboControl_Struct.Robo_Target_J7 -=
-          Gimbal_Control_Struct.J7.dev->data.Zero_Offset_Rad;
+          2.0f * RoboControl_Struct.Robo_Target_Pitch1 + 0.8724f;
+      RoboControl_Struct.Robo_Target_Pitch2 += 0.4215f;
       if (CustomerData.K1 == 0)
-        RoboControl_Struct.Robo_Target_Clap = (65) * DEG_TO_RAD;
+        Robo_Clap_Set_Open(1U);
       if (CustomerData.K2 == 0)
-        RoboControl_Struct.Robo_Target_Clap = (0) * DEG_TO_RAD;
+        Robo_Clap_Set_Open(0U);
     }
 
-    /*===| 控制参数限幅 |===*/
-    Limit_float(&RoboControl_Struct.Robo_Target_Yaw, (250) * DEG_TO_RAD, (-250) * DEG_TO_RAD);
-    Limit_float(&RoboControl_Struct.Robo_Target_Pitch1,
-                Robo_Pitch1_Angle_Rad(-10.0f),
-                Robo_Pitch1_Angle_Rad(-190.0f));
-    Limit_float(&RoboControl_Struct.Robo_Target_Pitch2,
-                Robo_Pitch2_Angle_Rad(0.0f),
-                Robo_Pitch2_Angle_Rad(-92.0f));
-    Limit_float(&RoboControl_Struct.Robo_Target_J4, (130) * DEG_TO_RAD, (-130) * DEG_TO_RAD);
-    Limit_float(&RoboControl_Struct.Robo_Target_J5, (90) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO),
-                (-90) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO));
-    Limit_float(&RoboControl_Struct.Robo_Target_J6, (75) * DEG_TO_RAD, (-75) * DEG_TO_RAD);
-    Limit_float(&RoboControl_Struct.Robo_Target_J7,
-                Robo_J7_Angle_Rad(80.0f),
-                Robo_J7_Angle_Rad(-80.0f));
-    Limit_float(&RoboControl_Struct.Robo_Target_Clap, (65) * DEG_TO_RAD, (-4) * DEG_TO_RAD);
-    Limit_float(&RoboControl_Struct.Robo_Target_Camera_Y, (100) * DEG_TO_RAD, (3) * DEG_TO_RAD);
+    /*===| 控制参数限幅（与 Gimbal.c 的 joint_init_limits 共用 Gimbal.h
+     * 限位宏；Control_Filter 内部会对输入/输出/Last 二次限幅）|===*/
+    Robo_Limit_Arm_Targets();
+    Limit_float(&RoboControl_Struct.Robo_Target_Camera_Y, (100) * DEG_TO_RAD,
+                (3) * DEG_TO_RAD);
     Limit_float(&RoboControl_Struct.Robo_Target_Camera_X, (180) * DEG_TO_RAD,
                 (-180) * DEG_TO_RAD);
 
-    Limit_float(&RoboControl_Struct.Robo_Target_Leg_Angle, (-1) * DEG_TO_RAD, (-41) * DEG_TO_RAD);
+    Limit_float(&RoboControl_Struct.Robo_Target_Leg_Angle, (-1) * DEG_TO_RAD,
+                (-41) * DEG_TO_RAD);
     /*===| 根据底盘运动状态得到Wz |===*/
     Get_Chassis_Wz();
 
-    /*===| 控制参数低通滤波 |===*/
+    /*===| 控制参数低通滤波（滤波后严格处于软限位内）|===*/
     Control_Filter();
+    Robo_Limit_Arm_Targets();
 
-    /*===| 平滑启停 |===*/
-    if (RoboControl_Struct.Robo_Enable)
-      RoboControl_Struct.Smooth_Start_K += 0.00033333f;
-    else
-      RoboControl_Struct.Smooth_Start_K -= 0.001f;
-    Limit_float(&RoboControl_Struct.Smooth_Start_K, 1, 0);
+    Remote_Task_DWT_Count++;
 
     osDelay(1);
   }
@@ -407,40 +408,87 @@ void Get_Chassis_Wz(void) {
 }
 
 /**
+ * @brief 将输入浮点目标消毒（防 NaN/Inf）并限幅在 [min_val, max_val]
+ */
+static void Robo_Clamp_Finite(float *val, float max_val, float min_val,
+                              float fallback) {
+  if (val == NULL || max_val < min_val)
+    return;
+  if (!isfinite(*val))
+    *val = fallback;
+  Limit_float(val, max_val, min_val);
+}
+
+/**
+ * @brief 统一机械臂 8 轴目标限幅（与 Gimbal.h 限位宏保持一致）
+ */
+static void Robo_Limit_Arm_Targets(void) {
+  Robo_Clamp_Finite(&RoboControl_Struct.Robo_Target_Yaw, GIMBAL_YAW_MAX_RAD,
+                    GIMBAL_YAW_MIN_RAD, 0.0f);
+  Robo_Clamp_Finite(&RoboControl_Struct.Robo_Target_Pitch1,
+                    GIMBAL_PITCH1_MAX_RAD, GIMBAL_PITCH1_MIN_RAD, 0.0f);
+  Robo_Clamp_Finite(&RoboControl_Struct.Robo_Target_Pitch2,
+                    GIMBAL_PITCH2_MAX_RAD, GIMBAL_PITCH2_MIN_RAD, 0.0f);
+  Robo_Clamp_Finite(&RoboControl_Struct.Robo_Target_J4, GIMBAL_J4_MAX_RAD,
+                    GIMBAL_J4_MIN_RAD, 0.0f);
+  Robo_Clamp_Finite(&RoboControl_Struct.Robo_Target_J5, GIMBAL_J5_MAX_RAD,
+                    GIMBAL_J5_MIN_RAD, 0.0f);
+  Robo_Clamp_Finite(&RoboControl_Struct.Robo_Target_J6, GIMBAL_J6_MAX_RAD,
+                    GIMBAL_J6_MIN_RAD, 0.0f);
+  Robo_Clamp_Finite(&RoboControl_Struct.Robo_Target_J7, GIMBAL_J7_MAX_RAD,
+                    GIMBAL_J7_MIN_RAD, 0.0f);
+  Robo_Clamp_Finite(&RoboControl_Struct.Robo_Target_Clap, GIMBAL_CLAP_OPEN_RAD,
+                    GIMBAL_CLAP_MIN_RAD, GIMBAL_CLAP_OPEN_RAD);
+}
+
+/**
+ * @brief 单轴目标一阶低通滤波，并在滤波前后同步夹紧目标与历史值
+ */
+static float Robo_Filter_Axis(float target, float *last, float min_val,
+                              float max_val, float fallback) {
+  float t = isfinite(target) ? target : fallback;
+  Limit_float(&t, max_val, min_val);
+  float l = (last != NULL && isfinite(*last)) ? *last : t;
+  Limit_float(&l, max_val, min_val);
+  float out = 0.3f * t + (1.0f - 0.3f) * l;
+  Limit_float(&out, max_val, min_val);
+  if (last != NULL)
+    *last = out;
+  return out;
+}
+
+/**
  * @brief 输入参数低通滤波
  */
 void Control_Filter(void) {
-  RoboControl_Struct.Robo_Target_Yaw =
-      0.3f * RoboControl_Struct.Robo_Target_Yaw +
-      (1 - 0.3f) * RoboControl_Struct.Robo_Target_Yaw_Last;
-  RoboControl_Struct.Robo_Target_Pitch1 =
-      0.3f * RoboControl_Struct.Robo_Target_Pitch1 +
-      (1 - 0.3f) * RoboControl_Struct.Robo_Target_Pitch1_Last;
-  RoboControl_Struct.Robo_Target_Pitch2 =
-      0.3f * RoboControl_Struct.Robo_Target_Pitch2 +
-      (1 - 0.3f) * RoboControl_Struct.Robo_Target_Pitch2_Last;
-  RoboControl_Struct.Robo_Target_J4 =
-      0.3f * RoboControl_Struct.Robo_Target_J4 +
-      (1 - 0.3f) * RoboControl_Struct.Robo_Target_J4_Last;
-  RoboControl_Struct.Robo_Target_J5 =
-      0.3f * RoboControl_Struct.Robo_Target_J5 +
-      (1 - 0.3f) * RoboControl_Struct.Robo_Target_J5_Last;
-  RoboControl_Struct.Robo_Target_J6 =
-      0.3f * RoboControl_Struct.Robo_Target_J6 +
-      (1 - 0.3f) * RoboControl_Struct.Robo_Target_J6_Last;
-  RoboControl_Struct.Robo_Target_J7 =
-      0.3f * RoboControl_Struct.Robo_Target_J7 +
-      (1 - 0.3f) * RoboControl_Struct.Robo_Target_J7_Last;
-
-  RoboControl_Struct.Robo_Target_Yaw_Last = RoboControl_Struct.Robo_Target_Yaw;
-  RoboControl_Struct.Robo_Target_Pitch1_Last =
-      RoboControl_Struct.Robo_Target_Pitch1;
-  RoboControl_Struct.Robo_Target_Pitch2_Last =
-      RoboControl_Struct.Robo_Target_Pitch2;
-  RoboControl_Struct.Robo_Target_J4_Last = RoboControl_Struct.Robo_Target_J4;
-  RoboControl_Struct.Robo_Target_J5_Last = RoboControl_Struct.Robo_Target_J5;
-  RoboControl_Struct.Robo_Target_J6_Last = RoboControl_Struct.Robo_Target_J6;
-  RoboControl_Struct.Robo_Target_J7_Last = RoboControl_Struct.Robo_Target_J7;
+  RoboControl_Struct.Robo_Target_Yaw = Robo_Filter_Axis(
+      RoboControl_Struct.Robo_Target_Yaw,
+      &RoboControl_Struct.Robo_Target_Yaw_Last, GIMBAL_YAW_MIN_RAD,
+      GIMBAL_YAW_MAX_RAD, 0.0f);
+  RoboControl_Struct.Robo_Target_Pitch1 = Robo_Filter_Axis(
+      RoboControl_Struct.Robo_Target_Pitch1,
+      &RoboControl_Struct.Robo_Target_Pitch1_Last, GIMBAL_PITCH1_MIN_RAD,
+      GIMBAL_PITCH1_MAX_RAD, 0.0f);
+  RoboControl_Struct.Robo_Target_Pitch2 = Robo_Filter_Axis(
+      RoboControl_Struct.Robo_Target_Pitch2,
+      &RoboControl_Struct.Robo_Target_Pitch2_Last, GIMBAL_PITCH2_MIN_RAD,
+      GIMBAL_PITCH2_MAX_RAD, 0.0f);
+  RoboControl_Struct.Robo_Target_J4 = Robo_Filter_Axis(
+      RoboControl_Struct.Robo_Target_J4,
+      &RoboControl_Struct.Robo_Target_J4_Last, GIMBAL_J4_MIN_RAD,
+      GIMBAL_J4_MAX_RAD, 0.0f);
+  RoboControl_Struct.Robo_Target_J5 = Robo_Filter_Axis(
+      RoboControl_Struct.Robo_Target_J5,
+      &RoboControl_Struct.Robo_Target_J5_Last, GIMBAL_J5_MIN_RAD,
+      GIMBAL_J5_MAX_RAD, 0.0f);
+  RoboControl_Struct.Robo_Target_J6 = Robo_Filter_Axis(
+      RoboControl_Struct.Robo_Target_J6,
+      &RoboControl_Struct.Robo_Target_J6_Last, GIMBAL_J6_MIN_RAD,
+      GIMBAL_J6_MAX_RAD, 0.0f);
+  RoboControl_Struct.Robo_Target_J7 = Robo_Filter_Axis(
+      RoboControl_Struct.Robo_Target_J7,
+      &RoboControl_Struct.Robo_Target_J7_Last, GIMBAL_J7_MIN_RAD,
+      GIMBAL_J7_MAX_RAD, 0.0f);
 }
 
 /**
@@ -448,23 +496,27 @@ void Control_Filter(void) {
  */
 void RemoteControl_Float(void) {
   if (Remote_Release_Pause) {
+    /* Pitch1/Pitch2 预设姿态与阈值均已换算到新软件零点坐标 [rad]
+     * （Pitch1 零偏 -0.8724 rad，Pitch2 零偏 -0.4215 rad）；J7
+     * 直接按新零点使用。 */
     if (Remote_Press_Custom_L && Remote.Wheel > -0.6f && Remote.Wheel < 0.6f) {
-      Acc_Slow((0) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_Yaw, (200.0f) * DEG_TO_RAD,
-               Robo_Task_Dt);
-      Acc_Slow(Robo_Pitch1_Angle_Rad(-20.0f), &RoboControl_Struct.Robo_Target_Pitch1, (350.0f) * DEG_TO_RAD,
-               Robo_Task_Dt);
-      Acc_Slow(Robo_Pitch2_Angle_Rad(-10.0f), &RoboControl_Struct.Robo_Target_Pitch2, (200.0f) * DEG_TO_RAD,
-               Robo_Task_Dt);
-      Acc_Slow((0) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J4, (200.0f) * DEG_TO_RAD,
-               Robo_Task_Dt);
-      Acc_Slow((0) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO), &RoboControl_Struct.Robo_Target_J5,
+      Acc_Slow((0) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_Yaw,
+               (200.0f) * DEG_TO_RAD, Robo_Task_Dt);
+      Acc_Slow(0.523334f, &RoboControl_Struct.Robo_Target_Pitch1,
+               (350.0f) * DEG_TO_RAD, Robo_Task_Dt);
+      Acc_Slow(0.246967f, &RoboControl_Struct.Robo_Target_Pitch2,
+               (200.0f) * DEG_TO_RAD, Robo_Task_Dt);
+      Acc_Slow((0) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J4,
+               (200.0f) * DEG_TO_RAD, Robo_Task_Dt);
+      Acc_Slow((0) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO),
+               &RoboControl_Struct.Robo_Target_J5,
                (200.0f) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO), Robo_Task_Dt);
-      Acc_Slow((0) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J6, (200.0f) * DEG_TO_RAD,
-               Robo_Task_Dt);
-      Acc_Slow(Robo_J7_Angle_Rad(0.0f), &RoboControl_Struct.Robo_Target_J7, (200.0f) * DEG_TO_RAD,
-               Robo_Task_Dt);
-      Acc_Slow((1) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_Leg_Angle, (35.0f) * DEG_TO_RAD,
-               Robo_Task_Dt);
+      Acc_Slow((0) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J6,
+               (200.0f) * DEG_TO_RAD, Robo_Task_Dt);
+      Acc_Slow((0.0f) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J7,
+               (200.0f) * DEG_TO_RAD, Robo_Task_Dt);
+      Acc_Slow((1) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_Leg_Angle,
+               (35.0f) * DEG_TO_RAD, Robo_Task_Dt);
       RoboControl_Struct.Robo_Target_Camera_X = (0) * DEG_TO_RAD;
       RoboControl_Struct.Robo_Target_Camera_Y = (24) * DEG_TO_RAD;
     }
@@ -480,42 +532,48 @@ void RemoteControl_Float(void) {
           Robo_Wz_MaxSpeed * RoboControl_Struct.Chassis_Speed_Level / 5.0f *
               Remote.Right_X +
           0.5 * RoboControl_Struct.En_MODE_Flag_3;
-      //			RoboControl_Struct.Robo_Target_Yaw -= (Robo_Task_Dt * 200.0f * Remote.Right_X) * DEG_TO_RAD;
-      RoboControl_Struct.Robo_Target_Leg_Angle += (Robo_Task_Dt * 35 * Remote.Right_Y) * DEG_TO_RAD;
-      //			RoboControl_Struct.Robo_Target_Camera_X -= (Robo_Task_Dt * 100.0f * Remote.Right_X) * DEG_TO_RAD; 自动上台阶
+      //			RoboControl_Struct.Robo_Target_Yaw -=
+      //(Robo_Task_Dt * 200.0f * Remote.Right_X) * DEG_TO_RAD;
+      RoboControl_Struct.Robo_Target_Leg_Angle +=
+          (Robo_Task_Dt * 35 * Remote.Right_Y) * DEG_TO_RAD;
+      //			RoboControl_Struct.Robo_Target_Camera_X -=
+      //(Robo_Task_Dt * 100.0f * Remote.Right_X) * DEG_TO_RAD; 自动上台阶
       if (RoboControl_Struct.auto_up_flag == 1) {
-        Acc_Slow(Robo_Pitch2_Angle_Rad(-48.0f), &RoboControl_Struct.Robo_Target_Pitch2,
+        Acc_Slow(-0.416258f, &RoboControl_Struct.Robo_Target_Pitch2,
                  (140.0f) * DEG_TO_RAD, Robo_Task_Dt);
-        Acc_Slow((-4) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_Yaw, (20.0f) * DEG_TO_RAD,
-                 Robo_Task_Dt);
+        Acc_Slow((-4) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_Yaw,
+                 (20.0f) * DEG_TO_RAD, Robo_Task_Dt);
         Limit_float(&RoboControl_Struct.Robo_Target_Vy, 0.9, -1.0);
-        if (fabsf(INS.atanyz * DEG_TO_RAD) < 157 * DEG_TO_RAD && Remote.Left_Y > 0.2f) {
+        if (fabsf(INS.atanyz * DEG_TO_RAD) < 157 * DEG_TO_RAD &&
+            Remote.Left_Y > 0.2f) {
           //							Buzzer_Set_SoundEffect
           //(Buzzer_SoundEffect_Aim_ON);
-          Acc_Slow(Robo_Pitch1_Angle_Rad(-185.0f), &RoboControl_Struct.Robo_Target_Pitch1,
+          Acc_Slow(-2.356459f, &RoboControl_Struct.Robo_Target_Pitch1,
                    (350.0f) * DEG_TO_RAD, Robo_Task_Dt);
-          Acc_Slow(Robo_Pitch2_Angle_Rad(-85.0f), &RoboControl_Struct.Robo_Target_Pitch2,
+          Acc_Slow(-1.062030f, &RoboControl_Struct.Robo_Target_Pitch2,
                    (150.0f) * DEG_TO_RAD, Robo_Task_Dt);
           RoboControl_Struct.auto_up_flag_2 = 1;
         }
-        if (RoboControl_Struct.Robo_Target_Pitch1 < Robo_Pitch1_Angle_Rad(-175.0f) &&
+        if (RoboControl_Struct.Robo_Target_Pitch1 < -2.181926f &&
             Remote.Left_Y > 0.2f && RoboControl_Struct.auto_up_flag_2 == 1) {
-          Acc_Slow((-41) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_Leg_Angle,
+          Acc_Slow((-41) * DEG_TO_RAD,
+                   &RoboControl_Struct.Robo_Target_Leg_Angle,
                    (45.0f) * DEG_TO_RAD, Robo_Task_Dt);
           if (RoboControl_Struct.Robo_Target_Leg_Angle < (-40.5) * DEG_TO_RAD) {
             RoboControl_Struct.auto_up_flag_2 = 0;
           }
         }
 
-        if (fabsf(INS.atanyz * DEG_TO_RAD) > 173 * DEG_TO_RAD && Remote.Left_Y > 0.2f) {
+        if (fabsf(INS.atanyz * DEG_TO_RAD) > 173 * DEG_TO_RAD &&
+            Remote.Left_Y > 0.2f) {
           //							Buzzer_Set_SoundEffect
           //(Buzzer_SoundEffect_Aim_OFF);
           RoboControl_Struct.auto_up_flag_2 = 0;
           Acc_Slow((-1) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_Leg_Angle,
                    (100.0f) * DEG_TO_RAD, Robo_Task_Dt);
-          Acc_Slow(Robo_Pitch1_Angle_Rad(-20.0f), &RoboControl_Struct.Robo_Target_Pitch1,
+          Acc_Slow(0.523334f, &RoboControl_Struct.Robo_Target_Pitch1,
                    (100.0f) * DEG_TO_RAD, Robo_Task_Dt);
-          Acc_Slow(Robo_Pitch2_Angle_Rad(-10.0f), &RoboControl_Struct.Robo_Target_Pitch2,
+          Acc_Slow(0.246967f, &RoboControl_Struct.Robo_Target_Pitch2,
                    (50.0f) * DEG_TO_RAD, Robo_Task_Dt);
         }
       }
@@ -524,59 +582,82 @@ void RemoteControl_Float(void) {
       RoboControl_Struct.Robo_Target_Vy = 0;
       RoboControl_Struct.Robo_Target_Wz = 0;
     }
+    /* Trigger 上升沿在 1 kHz 任务内做单次边沿检测；不使用每 100 ms 才刷新一次的
+     * Remote_Last.Trigger，也不每拍强行覆盖
+     * Robo_Target_Clap，避免按住时连续翻转或冲掉同步/K1K2 目标。 */
+    {
+      static uint8_t s_clap_trigger_last = 0U;
+      uint8_t trigger_now =
+          (Remote.If_Remote_Connect != 0U && Remote.Trigger != 0U) ? 1U : 0U;
+      if (trigger_now != 0U && s_clap_trigger_last == 0U) {
+        Robo_Clap_Set_Open((uint8_t)(RoboControl_Struct.clap_flag ^ 1U));
+      }
+      s_clap_trigger_last = trigger_now;
+    }
 
     if (Remote.Wheel < -0.6f) {
-      RoboControl_Struct.Robo_Target_Pitch1 -= (Robo_Task_Dt * 300.0f * (Remote.Left_Y)) * DEG_TO_RAD;
-      RoboControl_Struct.Robo_Target_Pitch2 -= (Robo_Task_Dt * 300.0f * Remote.Right_Y) * DEG_TO_RAD;
-      RoboControl_Struct.Robo_Target_J4 += (Robo_Task_Dt * 200.0f * Remote.Left_X) * DEG_TO_RAD;
-      RoboControl_Struct.Robo_Target_J5 += (Robo_Task_Dt * 200.0f * Remote.Right_X) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO);
+      RoboControl_Struct.Robo_Target_Pitch1 -=
+          (Robo_Task_Dt * 300.0f * (Remote.Left_Y)) * DEG_TO_RAD;
+      RoboControl_Struct.Robo_Target_Pitch2 -=
+          (Robo_Task_Dt * 300.0f * Remote.Right_Y) * DEG_TO_RAD;
+      RoboControl_Struct.Robo_Target_J4 +=
+          (Robo_Task_Dt * 200.0f * Remote.Left_X) * DEG_TO_RAD;
+      RoboControl_Struct.Robo_Target_J5 +=
+          (Robo_Task_Dt * 200.0f * Remote.Right_X) *
+          (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO);
     } else if (Remote.Wheel > 0.6f) {
-      RoboControl_Struct.Robo_Target_J6 -= (Robo_Task_Dt * 200.0f * Remote.Right_Y) * DEG_TO_RAD;
-      RoboControl_Struct.Robo_Target_J7 -= (Robo_Task_Dt * 200.0f * Remote.Right_X) * DEG_TO_RAD;
+      RoboControl_Struct.Robo_Target_J6 -=
+          (Robo_Task_Dt * 200.0f * Remote.Right_Y) * DEG_TO_RAD;
+      RoboControl_Struct.Robo_Target_J7 -=
+          (Robo_Task_Dt * 200.0f * Remote.Right_X) * DEG_TO_RAD;
       //自动存矿
       if (Remote.Left_X > 0.6f &&
-          Gimbal_Control_Struct.Pitch1.dev->data.Total_Angle_Rad >= Robo_Pitch1_Angle_Rad(-149.0f)) {
+          Gimbal_Control_Struct.Pitch1.dev->data.Total_Angle_Rad >=
+              -1.728141f) {
         Acc_Slow((-168.2) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_Yaw,
                  (300.0f) * DEG_TO_RAD, 0.001f);
-        Acc_Slow(Robo_Pitch1_Angle_Rad(-150.2f), &RoboControl_Struct.Robo_Target_Pitch1,
+        Acc_Slow(-1.749085f, &RoboControl_Struct.Robo_Target_Pitch1,
                  (100.0f) * DEG_TO_RAD, 0.001f);
-        Acc_Slow(Robo_Pitch2_Angle_Rad(-27.0f), &RoboControl_Struct.Robo_Target_Pitch2,
+        Acc_Slow(-0.049739f, &RoboControl_Struct.Robo_Target_Pitch2,
                  (50.0f) * DEG_TO_RAD, 0.001f);
-        Acc_Slow((36.7) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J4, (100.0f) * DEG_TO_RAD,
-                 0.001f);
+        Acc_Slow((36.7) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J4,
+                 (100.0f) * DEG_TO_RAD, 0.001f);
         Acc_Slow((-54.3) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO),
                  &RoboControl_Struct.Robo_Target_J5,
                  (100.0f) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO), 0.001f);
-        Acc_Slow((-14.8) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J6, (100.0f) * DEG_TO_RAD,
-                 0.001f);
-        Acc_Slow(Robo_J7_Angle_Rad(-1.9f), &RoboControl_Struct.Robo_Target_J7, (100.0f) * DEG_TO_RAD,
-                 0.001f);
+        Acc_Slow((-14.8) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J6,
+                 (100.0f) * DEG_TO_RAD, 0.001f);
+        Acc_Slow((-1.9f) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J7,
+                 (100.0f) * DEG_TO_RAD, 0.001f);
       } else if (Remote.Left_X > 0.6f &&
-                 Gimbal_Control_Struct.Pitch1.dev->data.Total_Angle_Rad < Robo_Pitch1_Angle_Rad(-149.0f)) {
+                 Gimbal_Control_Struct.Pitch1.dev->data.Total_Angle_Rad <
+                     -1.728141f) {
         Acc_Slow((-33.8) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO),
                  &RoboControl_Struct.Robo_Target_J5,
                  (100.0f) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO), 0.001f);
       }
 
       if (Remote.Left_X < -0.6f &&
-          Gimbal_Control_Struct.Pitch1.dev->data.Total_Angle_Rad >= Robo_Pitch1_Angle_Rad(-147.0f)) {
-        Acc_Slow((140.5) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_Yaw, (300.0f) * DEG_TO_RAD,
-                 0.001f);
-        Acc_Slow(Robo_Pitch1_Angle_Rad(-148.4f), &RoboControl_Struct.Robo_Target_Pitch1,
+          Gimbal_Control_Struct.Pitch1.dev->data.Total_Angle_Rad >=
+              -1.693234f) {
+        Acc_Slow((140.5) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_Yaw,
+                 (300.0f) * DEG_TO_RAD, 0.001f);
+        Acc_Slow(-1.717669f, &RoboControl_Struct.Robo_Target_Pitch1,
                  (100.0f) * DEG_TO_RAD, 0.001f);
-        Acc_Slow(Robo_Pitch2_Angle_Rad(-23.1f), &RoboControl_Struct.Robo_Target_Pitch2,
+        Acc_Slow(0.018329f, &RoboControl_Struct.Robo_Target_Pitch2,
                  (50.0f) * DEG_TO_RAD, 0.001f);
-        Acc_Slow((-3.0) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J4, (100.0f) * DEG_TO_RAD,
-                 0.001f);
+        Acc_Slow((-3.0) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J4,
+                 (100.0f) * DEG_TO_RAD, 0.001f);
         Acc_Slow((-55.9) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO),
                  &RoboControl_Struct.Robo_Target_J5,
                  (100.0f) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO), 0.001f);
-        Acc_Slow((-3.1) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J6, (100.0f) * DEG_TO_RAD,
-                 0.001f);
-        Acc_Slow(Robo_J7_Angle_Rad(15.2f), &RoboControl_Struct.Robo_Target_J7, (100.0f) * DEG_TO_RAD,
-                 0.001f);
+        Acc_Slow((-3.1) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J6,
+                 (100.0f) * DEG_TO_RAD, 0.001f);
+        Acc_Slow((15.2f) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J7,
+                 (100.0f) * DEG_TO_RAD, 0.001f);
       } else if (Remote.Left_X < -0.6f &&
-                 Gimbal_Control_Struct.Pitch1.dev->data.Total_Angle_Rad < Robo_Pitch1_Angle_Rad(-147.0f)) {
+                 Gimbal_Control_Struct.Pitch1.dev->data.Total_Angle_Rad <
+                     -1.693234f) {
         Acc_Slow((-19.1) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO),
                  &RoboControl_Struct.Robo_Target_J5,
                  (100.0f) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO), 0.001f);
@@ -584,81 +665,73 @@ void RemoteControl_Float(void) {
 
       //自动取矿
 
-      if (Remote.Left_Y > 0.6f &&
-          Gimbal_Control_Struct.Clap.dev->data.Angle_Rad < (35) * DEG_TO_RAD) {
+      if (Remote.Left_Y > 0.6f && Robo_Clap_Angle_Rad() < GIMBAL_CLAP_MID_RAD) {
         Acc_Slow((-180.4) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_Yaw,
                  (300.0f) * DEG_TO_RAD, 0.001f);
-        Acc_Slow(Robo_Pitch1_Angle_Rad(-162.7f), &RoboControl_Struct.Robo_Target_Pitch1,
+        Acc_Slow(-1.967251f, &RoboControl_Struct.Robo_Target_Pitch1,
                  (100.0f) * DEG_TO_RAD, 0.001f);
-        Acc_Slow(Robo_Pitch2_Angle_Rad(-12.2f), &RoboControl_Struct.Robo_Target_Pitch2,
+        Acc_Slow(0.208570f, &RoboControl_Struct.Robo_Target_Pitch2,
                  (50.0f) * DEG_TO_RAD, 0.001f);
-        Acc_Slow((39.5) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J4, (100.0f) * DEG_TO_RAD,
-                 0.001f);
+        Acc_Slow((39.5) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J4,
+                 (100.0f) * DEG_TO_RAD, 0.001f);
         Acc_Slow((-60) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO),
                  &RoboControl_Struct.Robo_Target_J5,
                  (100.0f) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO), 0.001f);
-        Acc_Slow((-10.3) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J6, (100.0f) * DEG_TO_RAD,
-                 0.001f);
-        Acc_Slow(Robo_J7_Angle_Rad(-1.9f), &RoboControl_Struct.Robo_Target_J7, (100.0f) * DEG_TO_RAD,
-                 0.001f);
+        Acc_Slow((-10.3) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J6,
+                 (100.0f) * DEG_TO_RAD, 0.001f);
+        Acc_Slow((-1.9f) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J7,
+                 (100.0f) * DEG_TO_RAD, 0.001f);
 
       } else if (Remote.Left_Y > 0.6f &&
-                 Gimbal_Control_Struct.Clap.dev->data.Angle_Rad > (35) * DEG_TO_RAD) {
+                 Robo_Clap_Angle_Rad() >= GIMBAL_CLAP_MID_RAD) {
         Acc_Slow((-90) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO),
                  &RoboControl_Struct.Robo_Target_J5,
                  (100.0f) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO), 0.001f);
       }
 
       if (Remote.Left_Y < -0.6f &&
-          Gimbal_Control_Struct.Clap.dev->data.Angle_Rad < (35) * DEG_TO_RAD) {
-        Acc_Slow((137.1) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_Yaw, (500.0f) * DEG_TO_RAD,
-                 0.001f);
-        Acc_Slow(Robo_Pitch1_Angle_Rad(-156.6f), &RoboControl_Struct.Robo_Target_Pitch1,
+          Robo_Clap_Angle_Rad() < GIMBAL_CLAP_MID_RAD) {
+        Acc_Slow((137.1) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_Yaw,
+                 (500.0f) * DEG_TO_RAD, 0.001f);
+        Acc_Slow(-1.860786f, &RoboControl_Struct.Robo_Target_Pitch1,
                  (200.0f) * DEG_TO_RAD, 0.001f);
-        Acc_Slow(Robo_Pitch2_Angle_Rad(-15.5f), &RoboControl_Struct.Robo_Target_Pitch2,
+        Acc_Slow(0.150974f, &RoboControl_Struct.Robo_Target_Pitch2,
                  (30.0f) * DEG_TO_RAD, 0.001f);
-        Acc_Slow((11.8) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J4, (110.0f) * DEG_TO_RAD,
-                 0.001f);
+        Acc_Slow((11.8) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J4,
+                 (110.0f) * DEG_TO_RAD, 0.001f);
         Acc_Slow((-40.0) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO),
                  &RoboControl_Struct.Robo_Target_J5,
                  (40.0f) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO), 0.001f);
-        Acc_Slow((-3.1) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J6, (110.0f) * DEG_TO_RAD,
-                 0.001f);
-        Acc_Slow(Robo_J7_Angle_Rad(27.0f), &RoboControl_Struct.Robo_Target_J7, (120.0f) * DEG_TO_RAD,
-                 0.001f);
+        Acc_Slow((-3.1) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J6,
+                 (110.0f) * DEG_TO_RAD, 0.001f);
+        Acc_Slow((27.0f) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J7,
+                 (120.0f) * DEG_TO_RAD, 0.001f);
       } else if (Remote.Left_Y < -0.6f &&
-                 Gimbal_Control_Struct.Clap.dev->data.Angle_Rad > (35) * DEG_TO_RAD) {
+                 Robo_Clap_Angle_Rad() >= GIMBAL_CLAP_MID_RAD) {
         Acc_Slow((-85) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO),
                  &RoboControl_Struct.Robo_Target_J5,
                  (100.0f) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO), 0.001f);
       }
 
       if (Remote_Press_Custom_L) {
-        if (Gimbal_Control_Struct.Clap.dev->data.Angle_Rad > (35) * DEG_TO_RAD) {
-          Acc_Slow((0) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_Yaw, (200.0f) * DEG_TO_RAD,
-                   Robo_Task_Dt);
-          Acc_Slow(Robo_Pitch1_Angle_Rad(-20.0f), &RoboControl_Struct.Robo_Target_Pitch1,
-                   (350.0f) * DEG_TO_RAD, Robo_Task_Dt);
-          Acc_Slow(Robo_Pitch2_Angle_Rad(-10.0f), &RoboControl_Struct.Robo_Target_Pitch2,
+        if (Robo_Clap_Angle_Rad() >= GIMBAL_CLAP_MID_RAD) {
+          Acc_Slow((0) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_Yaw,
                    (200.0f) * DEG_TO_RAD, Robo_Task_Dt);
-          Acc_Slow((88.5) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J4, (200.0f) * DEG_TO_RAD,
-                   Robo_Task_Dt);
+          Acc_Slow(0.523334f, &RoboControl_Struct.Robo_Target_Pitch1,
+                   (350.0f) * DEG_TO_RAD, Robo_Task_Dt);
+          Acc_Slow(0.246967f, &RoboControl_Struct.Robo_Target_Pitch2,
+                   (200.0f) * DEG_TO_RAD, Robo_Task_Dt);
+          Acc_Slow((88.5) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J4,
+                   (200.0f) * DEG_TO_RAD, Robo_Task_Dt);
           Acc_Slow((0) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO),
                    &RoboControl_Struct.Robo_Target_J5,
-                   (200.0f) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO), Robo_Task_Dt);
-          Acc_Slow((78.7) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J6, (150.0f) * DEG_TO_RAD,
+                   (200.0f) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO),
                    Robo_Task_Dt);
-          Acc_Slow(Robo_J7_Angle_Rad(81.0f), &RoboControl_Struct.Robo_Target_J7, (200.0f) * DEG_TO_RAD,
-                   Robo_Task_Dt);
+          Acc_Slow((78.7) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J6,
+                   (150.0f) * DEG_TO_RAD, Robo_Task_Dt);
+          Acc_Slow((81.0f) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J7,
+                   (200.0f) * DEG_TO_RAD, Robo_Task_Dt);
         }
-        if (RoboControl_Struct.Robo_Target_J6 > (78) * DEG_TO_RAD) {
-          RoboControl_Struct.Robo_Target_Clap = (0) * DEG_TO_RAD;
-          RoboControl_Struct.reset_flag = 1;
-        }
-      } else if (Remote_Release_Custom_L &&
-                 RoboControl_Struct.reset_flag == 1) {
-        RoboControl_Struct.Robo_Target_Clap = (65) * DEG_TO_RAD;
-        RoboControl_Struct.reset_flag = 0;
       }
     }
   }
@@ -670,28 +743,32 @@ void RemoteControl_Bool(void) {
   //    {
   //				Acc_Slow(0,
   //&RoboControl_Struct.Robo_Target_Yaw,9220.0f,Robo_Task_Dt);
-  // Acc_Slow(Robo_Pitch1_Angle_Rad(-10.0f), &RoboControl_Struct.Robo_Target_Pitch1, (9220.0f) * DEG_TO_RAD, Robo_Task_Dt);
-  // Acc_Slow(Robo_Pitch2_Angle_Rad(0.0f), &RoboControl_Struct.Robo_Target_Pitch2, (9220.0f) * DEG_TO_RAD, Robo_Task_Dt);
-  // Acc_Slow((0) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J4, (9220.0f) * DEG_TO_RAD, Robo_Task_Dt);
-  // Acc_Slow((0) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO), &RoboControl_Struct.Robo_Target_J5, (9220.0f) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO), Robo_Task_Dt);
-  // Acc_Slow((0) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J6, (9220.0f) * DEG_TO_RAD, Robo_Task_Dt);
-  // Acc_Slow(Robo_J7_Angle_Rad(0.0f), &RoboControl_Struct.Robo_Target_J7, (9220.0f) * DEG_TO_RAD, Robo_Task_Dt);
+  // Acc_Slow(0.697867f,
+  // &RoboControl_Struct.Robo_Target_Pitch1, (9220.0f) * DEG_TO_RAD,
+  // Robo_Task_Dt); Acc_Slow(0.421500f,
+  // &RoboControl_Struct.Robo_Target_Pitch2, (9220.0f) * DEG_TO_RAD,
+  // Robo_Task_Dt); Acc_Slow((0) * DEG_TO_RAD,
+  // &RoboControl_Struct.Robo_Target_J4, (9220.0f) * DEG_TO_RAD, Robo_Task_Dt);
+  // Acc_Slow((0) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO),
+  // &RoboControl_Struct.Robo_Target_J5, (9220.0f) * (DEG_TO_RAD /
+  // GIMBAL_J5_CONTROL_RATIO), Robo_Task_Dt); Acc_Slow((0) * DEG_TO_RAD,
+  // &RoboControl_Struct.Robo_Target_J6, (9220.0f) * DEG_TO_RAD, Robo_Task_Dt);
+  // Acc_Slow((0.0f) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J7,
+  // (9220.0f) * DEG_TO_RAD, Robo_Task_Dt);
 
   //        RoboControl_Struct.Robo_Target_Yaw = (0) * DEG_TO_RAD;
-  //        RoboControl_Struct.Robo_Target_Pitch1 = Robo_Pitch1_Angle_Rad(-10.0f);
-  //        RoboControl_Struct.Robo_Target_Pitch2 = Robo_Pitch2_Angle_Rad(0.0f);
+  //        RoboControl_Struct.Robo_Target_Pitch1 = 0.697867f;
+  //        RoboControl_Struct.Robo_Target_Pitch2 = 0.421500f;
   //        RoboControl_Struct.Robo_Target_J4 = (0) * DEG_TO_RAD;
-  //        RoboControl_Struct.Robo_Target_J5 = (0) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO);
+  //        RoboControl_Struct.Robo_Target_J5 =
+  //            (0) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO);
   //        RoboControl_Struct.Robo_Target_J6 = (0) * DEG_TO_RAD;
-  //        RoboControl_Struct.Robo_Target_J7 = Robo_J7_Angle_Rad(0.0f);
+  //        RoboControl_Struct.Robo_Target_J7 = (0.0f) * DEG_TO_RAD;
   //    }
 
-  if (Remote_PressSingle_Trigger) {
-    if (Gimbal_Control_Struct.Clap.dev->data.Total_Angle_Rad > (15) * DEG_TO_RAD)
-      RoboControl_Struct.Robo_Target_Clap = (-4) * DEG_TO_RAD;
-    else
-      RoboControl_Struct.Robo_Target_Clap = (65) * DEG_TO_RAD;
-  }
+  /* Clap 开合切换已由 RemoteControl_Float() 按 1 kHz Trigger 上升沿与 clap_flag
+     统一处理； 此处不再基于 100 ms 刷新的 Remote_Last 二次改写
+     Robo_Target_Clap，避免延迟回弹。 */
 
   /*===| 按住Pause并控制摇杆进入组合功能 |===*/
   if (Remote_Press_Pause) {
@@ -765,8 +842,8 @@ void RemoteControl_Bool(void) {
   //    {
   //        if(Status == 0)
   //        {
-  //            RoboControl_Struct.Robo_Target_Pitch1 = Robo_Pitch1_Angle_Rad(-240.0f);
-  //            RoboControl_Struct.Robo_Target_Pitch2 = Robo_Pitch2_Angle_Rad(-100.0f);
+  //            RoboControl_Struct.Robo_Target_Pitch1 = -3.316390f;
+  //            RoboControl_Struct.Robo_Target_Pitch2 = -1.323830f;
   //        }
   //        else if(Status == 1)
   //        {
@@ -774,8 +851,8 @@ void RemoteControl_Bool(void) {
   //        }
   //        else if(Status == 2)
   //        {
-  //            RoboControl_Struct.Robo_Target_Pitch1 = Robo_Pitch1_Angle_Rad(0.0f);
-  //            RoboControl_Struct.Robo_Target_Pitch2 = Robo_Pitch2_Angle_Rad(0.0f);
+  //            RoboControl_Struct.Robo_Target_Pitch1 = 0.872400f;
+  //            RoboControl_Struct.Robo_Target_Pitch2 = 0.421500f;
   //        }
   //    }
 }
@@ -794,108 +871,130 @@ void KeyControl_Float(void) {
   RoboControl_Struct.Robo_Target_Wz = Robo_Vx_MaxSpeed *
                                       RoboControl_Struct.Chassis_Speed_Level /
                                       5.0f * Remote.Mouse_Vx / 2.0f;
-  RoboControl_Struct.Robo_Target_Leg_Angle += (Robo_Task_Dt * 90 * (Remote.Keyboard_R - Remote.Keyboard_F)) * DEG_TO_RAD;
+  RoboControl_Struct.Robo_Target_Leg_Angle +=
+      (Robo_Task_Dt * 90 * (Remote.Keyboard_R - Remote.Keyboard_F)) *
+      DEG_TO_RAD;
 }
 void KeyControl_Bool(void) {
 
   if (Remote_Press_Ctrl && Remote_Press_Q &&
-      Gimbal_Control_Struct.Pitch1.dev->data.Total_Angle_Rad >= Robo_Pitch1_Angle_Rad(-147.0f)) //向左存矿
+      Gimbal_Control_Struct.Pitch1.dev->data.Total_Angle_Rad >=
+          -1.693234f) //向左存矿
   {
     Acc_Slow((140.5) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_Yaw,
              (RoboControl_Struct.number * 200.0f) * DEG_TO_RAD, Robo_Task_Dt);
-    Acc_Slow(Robo_Pitch1_Angle_Rad(-148.4f), &RoboControl_Struct.Robo_Target_Pitch1,
+    Acc_Slow(-1.717669f, &RoboControl_Struct.Robo_Target_Pitch1,
              (RoboControl_Struct.number * 100.0f) * DEG_TO_RAD, Robo_Task_Dt);
-    Acc_Slow(Robo_Pitch2_Angle_Rad(-23.1f), &RoboControl_Struct.Robo_Target_Pitch2,
+    Acc_Slow(0.018329f, &RoboControl_Struct.Robo_Target_Pitch2,
              (RoboControl_Struct.number * 50.0f) * DEG_TO_RAD, Robo_Task_Dt);
     Acc_Slow((-3.0) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J4,
              (RoboControl_Struct.number * 100.0f) * DEG_TO_RAD, Robo_Task_Dt);
-    Acc_Slow((-55.9) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO), &RoboControl_Struct.Robo_Target_J5,
-             (RoboControl_Struct.number * 100.0f) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO),
+    Acc_Slow((-55.9) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO),
+             &RoboControl_Struct.Robo_Target_J5,
+             (RoboControl_Struct.number * 100.0f) *
+                 (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO),
              Robo_Task_Dt);
     Acc_Slow((-3.1) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J6,
              (RoboControl_Struct.number * 100.0f) * DEG_TO_RAD, Robo_Task_Dt);
-    Acc_Slow(Robo_J7_Angle_Rad(15.2f), &RoboControl_Struct.Robo_Target_J7,
+    Acc_Slow((15.2f) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J7,
              (RoboControl_Struct.number * 100.0f) * DEG_TO_RAD, Robo_Task_Dt);
   } else if (Remote_Press_Ctrl && Remote_Press_Q &&
-             Gimbal_Control_Struct.Pitch1.dev->data.Total_Angle_Rad < Robo_Pitch1_Angle_Rad(-147.0f)) {
-    Acc_Slow((-19.1) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO), &RoboControl_Struct.Robo_Target_J5,
-             (RoboControl_Struct.number * 100.0f) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO),
+             Gimbal_Control_Struct.Pitch1.dev->data.Total_Angle_Rad <
+                 -1.693234f) {
+    Acc_Slow((-19.1) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO),
+             &RoboControl_Struct.Robo_Target_J5,
+             (RoboControl_Struct.number * 100.0f) *
+                 (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO),
              Robo_Task_Dt);
   }
 
   if (Remote_Press_Ctrl && Remote_Press_E &&
-      Gimbal_Control_Struct.Pitch1.dev->data.Total_Angle_Rad >= Robo_Pitch1_Angle_Rad(-149.0f)) //向右存矿
+      Gimbal_Control_Struct.Pitch1.dev->data.Total_Angle_Rad >=
+          -1.728141f) //向右存矿
   {
     Acc_Slow((-168.2) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_Yaw,
              (RoboControl_Struct.number * 200.0f) * DEG_TO_RAD, Robo_Task_Dt);
-    Acc_Slow(Robo_Pitch1_Angle_Rad(-150.2f), &RoboControl_Struct.Robo_Target_Pitch1,
+    Acc_Slow(-1.749085f, &RoboControl_Struct.Robo_Target_Pitch1,
              (RoboControl_Struct.number * 100.0f) * DEG_TO_RAD, Robo_Task_Dt);
-    Acc_Slow(Robo_Pitch2_Angle_Rad(-27.0f), &RoboControl_Struct.Robo_Target_Pitch2,
+    Acc_Slow(-0.049739f, &RoboControl_Struct.Robo_Target_Pitch2,
              (RoboControl_Struct.number * 50.0f) * DEG_TO_RAD, Robo_Task_Dt);
     Acc_Slow((36.7) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J4,
              (RoboControl_Struct.number * 100.0f) * DEG_TO_RAD, Robo_Task_Dt);
-    Acc_Slow((-54.3) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO), &RoboControl_Struct.Robo_Target_J5,
-             (RoboControl_Struct.number * 100.0f) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO),
+    Acc_Slow((-54.3) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO),
+             &RoboControl_Struct.Robo_Target_J5,
+             (RoboControl_Struct.number * 100.0f) *
+                 (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO),
              Robo_Task_Dt);
     Acc_Slow((-14.8) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J6,
              (RoboControl_Struct.number * 100.0f) * DEG_TO_RAD, Robo_Task_Dt);
-    Acc_Slow(Robo_J7_Angle_Rad(-1.9f), &RoboControl_Struct.Robo_Target_J7,
+    Acc_Slow((-1.9f) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J7,
              (RoboControl_Struct.number * 100.0f) * DEG_TO_RAD, Robo_Task_Dt);
   } else if (Remote_Press_Ctrl && Remote_Press_E &&
-             Gimbal_Control_Struct.Pitch1.dev->data.Total_Angle_Rad < Robo_Pitch1_Angle_Rad(-149.0f)) {
-    Acc_Slow((-33.8) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO), &RoboControl_Struct.Robo_Target_J5,
-             (RoboControl_Struct.number * 100.0f) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO),
+             Gimbal_Control_Struct.Pitch1.dev->data.Total_Angle_Rad <
+                 -1.728141f) {
+    Acc_Slow((-33.8) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO),
+             &RoboControl_Struct.Robo_Target_J5,
+             (RoboControl_Struct.number * 100.0f) *
+                 (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO),
              Robo_Task_Dt);
   }
 
   if (Remote_Press_Shift && Remote_Press_Q &&
-      Gimbal_Control_Struct.Clap.dev->data.Angle_Rad < (35) * DEG_TO_RAD) //向左取矿
+      Robo_Clap_Angle_Rad() < GIMBAL_CLAP_MID_RAD) //向左取矿
   {
 
     Acc_Slow((137.1) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_Yaw,
              (RoboControl_Struct.number * 170.0f) * DEG_TO_RAD, Robo_Task_Dt);
-    Acc_Slow(Robo_Pitch1_Angle_Rad(-156.6f), &RoboControl_Struct.Robo_Target_Pitch1,
+    Acc_Slow(-1.860786f, &RoboControl_Struct.Robo_Target_Pitch1,
              (RoboControl_Struct.number * 110.0f) * DEG_TO_RAD, Robo_Task_Dt);
-    Acc_Slow(Robo_Pitch2_Angle_Rad(-15.5f), &RoboControl_Struct.Robo_Target_Pitch2,
+    Acc_Slow(0.150974f, &RoboControl_Struct.Robo_Target_Pitch2,
              (RoboControl_Struct.number * 50.0f) * DEG_TO_RAD, Robo_Task_Dt);
     Acc_Slow((11.8) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J4,
              (RoboControl_Struct.number * 110.0f) * DEG_TO_RAD, Robo_Task_Dt);
-    Acc_Slow((-40.0) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO), &RoboControl_Struct.Robo_Target_J5,
-             (RoboControl_Struct.number * 100.0f) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO),
+    Acc_Slow((-40.0) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO),
+             &RoboControl_Struct.Robo_Target_J5,
+             (RoboControl_Struct.number * 100.0f) *
+                 (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO),
              Robo_Task_Dt);
     Acc_Slow((-3.1) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J6,
              (RoboControl_Struct.number * 110.0f) * DEG_TO_RAD, Robo_Task_Dt);
-    Acc_Slow(Robo_J7_Angle_Rad(27.0f), &RoboControl_Struct.Robo_Target_J7,
+    Acc_Slow((27.0f) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J7,
              (RoboControl_Struct.number * 120.0f) * DEG_TO_RAD, Robo_Task_Dt);
   } else if (Remote_Press_Shift && Remote_Press_Q &&
-             Gimbal_Control_Struct.Clap.dev->data.Angle_Rad > (35) * DEG_TO_RAD) {
-    Acc_Slow((-85) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO), &RoboControl_Struct.Robo_Target_J5,
-             (RoboControl_Struct.number * 100.0f) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO),
+             Robo_Clap_Angle_Rad() >= GIMBAL_CLAP_MID_RAD) {
+    Acc_Slow((-85) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO),
+             &RoboControl_Struct.Robo_Target_J5,
+             (RoboControl_Struct.number * 100.0f) *
+                 (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO),
              Robo_Task_Dt);
   }
 
   if (Remote_Press_Shift && Remote_Press_E &&
-      Gimbal_Control_Struct.Clap.dev->data.Angle_Rad < (35) * DEG_TO_RAD) //向右取矿
+      Robo_Clap_Angle_Rad() < GIMBAL_CLAP_MID_RAD) //向右取矿
   {
     Acc_Slow((-180.4) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_Yaw,
              (RoboControl_Struct.number * 200.0f) * DEG_TO_RAD, Robo_Task_Dt);
-    Acc_Slow(Robo_Pitch1_Angle_Rad(-162.7f), &RoboControl_Struct.Robo_Target_Pitch1,
+    Acc_Slow(-1.967251f, &RoboControl_Struct.Robo_Target_Pitch1,
              (RoboControl_Struct.number * 100.0f) * DEG_TO_RAD, Robo_Task_Dt);
-    Acc_Slow(Robo_Pitch2_Angle_Rad(-12.2f), &RoboControl_Struct.Robo_Target_Pitch2,
+    Acc_Slow(0.208570f, &RoboControl_Struct.Robo_Target_Pitch2,
              (RoboControl_Struct.number * 50.0f) * DEG_TO_RAD, Robo_Task_Dt);
     Acc_Slow((39.5) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J4,
              (RoboControl_Struct.number * 100.0f) * DEG_TO_RAD, Robo_Task_Dt);
-    Acc_Slow((-52.1) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO), &RoboControl_Struct.Robo_Target_J5,
-             (RoboControl_Struct.number * 100.0f) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO),
+    Acc_Slow((-52.1) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO),
+             &RoboControl_Struct.Robo_Target_J5,
+             (RoboControl_Struct.number * 100.0f) *
+                 (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO),
              Robo_Task_Dt);
     Acc_Slow((-10.3) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J6,
              (RoboControl_Struct.number * 100.0f) * DEG_TO_RAD, Robo_Task_Dt);
-    Acc_Slow(Robo_J7_Angle_Rad(-1.9f), &RoboControl_Struct.Robo_Target_J7,
+    Acc_Slow((-1.9f) * DEG_TO_RAD, &RoboControl_Struct.Robo_Target_J7,
              (RoboControl_Struct.number * 100.0f) * DEG_TO_RAD, Robo_Task_Dt);
   } else if (Remote_Press_Shift && Remote_Press_E &&
-             Gimbal_Control_Struct.Clap.dev->data.Angle_Rad > (35) * DEG_TO_RAD) {
-    Acc_Slow((-90) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO), &RoboControl_Struct.Robo_Target_J5,
-             (RoboControl_Struct.number * 100.0f) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO),
+             Robo_Clap_Angle_Rad() >= GIMBAL_CLAP_MID_RAD) {
+    Acc_Slow((-90) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO),
+             &RoboControl_Struct.Robo_Target_J5,
+             (RoboControl_Struct.number * 100.0f) *
+                 (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO),
              Robo_Task_Dt);
   }
 
@@ -934,6 +1033,35 @@ void Robo_Stop(void) {
   robo_stop++;
 }
 
+static void Robo_Sync_Target_From_Joint(const joint_t *joint, float *target,
+                                        float *target_last, float min_rad,
+                                        float max_rad) {
+  if (joint == NULL || joint->dev == NULL || target == NULL ||
+      target_last == NULL || joint->dev->data.Position_Initialized == 0U)
+    return;
+  uint32_t primask = __get_PRIMASK();
+  __disable_irq();
+  float q = joint->dev->data.Total_Angle_Rad;
+  if (primask == 0U)
+    __enable_irq();
+  if (!isfinite(q))
+    return;
+  float lo = min_rad;
+  float hi = max_rad;
+  if (joint->limit_enabled != 0U && isfinite(joint->q_min) &&
+      isfinite(joint->q_max) && joint->q_min < joint->q_max) {
+    lo = joint->q_min;
+    hi = joint->q_max;
+  }
+  Limit_float(&q, hi, lo);
+  primask = __get_PRIMASK();
+  __disable_irq();
+  *target_last = q;
+  *target = q;
+  if (primask == 0U)
+    __enable_irq();
+}
+
 /**
  * @brief 重启机器人
  */
@@ -944,23 +1072,43 @@ void Robo_Restart(void) {
   return;
 #endif
 
-  /*===| 重启目标保持原机械姿态，相关关节转换到软件零点坐标 |===*/
-  RoboControl_Struct.Robo_Target_Yaw = (0) * DEG_TO_RAD;
-  RoboControl_Struct.Robo_Target_Pitch1 = Robo_Pitch1_Angle_Rad(-15.0f);
-  RoboControl_Struct.Robo_Target_Pitch2 = Robo_Pitch2_Angle_Rad(-7.0f);
-  RoboControl_Struct.Robo_Target_J4 = (0) * DEG_TO_RAD;
-  RoboControl_Struct.Robo_Target_J5 = (0) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO);
-  RoboControl_Struct.Robo_Target_J6 = (0) * DEG_TO_RAD;
-  RoboControl_Struct.Robo_Target_J7 = Robo_J7_Angle_Rad(0.0f);
+  /*===| 重启时同步各关节当前位置与滤波历史（均按软限位限幅），避免无轨迹关节跳变 |===*/
+  Robo_Sync_Target_From_Joint(&Gimbal_Control_Struct.Yaw,
+                              &RoboControl_Struct.Robo_Target_Yaw,
+                              &RoboControl_Struct.Robo_Target_Yaw_Last,
+                              GIMBAL_YAW_MIN_RAD, GIMBAL_YAW_MAX_RAD);
+  Robo_Sync_Target_From_Joint(&Gimbal_Control_Struct.Pitch1,
+                              &RoboControl_Struct.Robo_Target_Pitch1,
+                              &RoboControl_Struct.Robo_Target_Pitch1_Last,
+                              GIMBAL_PITCH1_MIN_RAD, GIMBAL_PITCH1_MAX_RAD);
+  Robo_Sync_Target_From_Joint(&Gimbal_Control_Struct.Pitch2,
+                              &RoboControl_Struct.Robo_Target_Pitch2,
+                              &RoboControl_Struct.Robo_Target_Pitch2_Last,
+                              GIMBAL_PITCH2_MIN_RAD, GIMBAL_PITCH2_MAX_RAD);
+  Robo_Sync_Target_From_Joint(&Gimbal_Control_Struct.J4,
+                              &RoboControl_Struct.Robo_Target_J4,
+                              &RoboControl_Struct.Robo_Target_J4_Last,
+                              GIMBAL_J4_MIN_RAD, GIMBAL_J4_MAX_RAD);
+  Robo_Sync_Target_From_Joint(&Gimbal_Control_Struct.J5,
+                              &RoboControl_Struct.Robo_Target_J5,
+                              &RoboControl_Struct.Robo_Target_J5_Last,
+                              GIMBAL_J5_MIN_RAD, GIMBAL_J5_MAX_RAD);
+  Robo_Sync_Target_From_Joint(&Gimbal_Control_Struct.J6,
+                              &RoboControl_Struct.Robo_Target_J6,
+                              &RoboControl_Struct.Robo_Target_J6_Last,
+                              GIMBAL_J6_MIN_RAD, GIMBAL_J6_MAX_RAD);
+  Robo_Sync_Target_From_Joint(&Gimbal_Control_Struct.J7,
+                              &RoboControl_Struct.Robo_Target_J7,
+                              &RoboControl_Struct.Robo_Target_J7_Last,
+                              GIMBAL_J7_MIN_RAD, GIMBAL_J7_MAX_RAD);
+  Robo_Sync_Target_From_Joint(&Gimbal_Control_Struct.Clap,
+                              &RoboControl_Struct.Robo_Target_Clap,
+                              &RoboControl_Struct.Robo_Target_Clap_Last,
+                              GIMBAL_CLAP_MIN_RAD, GIMBAL_CLAP_OPEN_RAD);
+  Robo_Limit_Arm_Targets();
+  RoboControl_Struct.clap_flag =
+      (RoboControl_Struct.Robo_Target_Clap >= GIMBAL_CLAP_MID_RAD) ? 1U : 0U;
   RoboControl_Struct.Robo_Target_Leg_Angle = (0) * DEG_TO_RAD;
-
-  RoboControl_Struct.Robo_Target_Yaw_Last = (0) * DEG_TO_RAD;
-  RoboControl_Struct.Robo_Target_Pitch1_Last = RoboControl_Struct.Robo_Target_Pitch1;
-  RoboControl_Struct.Robo_Target_Pitch2_Last = RoboControl_Struct.Robo_Target_Pitch2;
-  RoboControl_Struct.Robo_Target_J4_Last = (0) * DEG_TO_RAD;
-  RoboControl_Struct.Robo_Target_J5_Last = (0) * (DEG_TO_RAD / GIMBAL_J5_CONTROL_RATIO);
-  RoboControl_Struct.Robo_Target_J6_Last = (0) * DEG_TO_RAD;
-  RoboControl_Struct.Robo_Target_J7_Last = RoboControl_Struct.Robo_Target_J7;
   RoboControl_Struct.Robo_Target_Leg_Angle_Last = (0) * DEG_TO_RAD;
   /*===| 云台电机清除错误 |===*/
 
@@ -968,7 +1116,6 @@ void Robo_Restart(void) {
   RoboControl_Struct.Chassis_State = Chassis_STATIC;
   RoboControl_Struct.Shoot_State = Shoot_State_Off;
   RoboControl_Struct.Gimbal_State = Gimbal_State_Normal;
-  RoboControl_Struct.Smooth_Start_K = 0;
   RoboControl_Struct.En_MODE_Flag_2 = 0;
   RoboControl_Struct.En_MODE_Flag_3 = 0;
 

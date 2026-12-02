@@ -34,9 +34,11 @@ typedef struct
     
     float I_Output_Max;
     float Output_Max;
+    uint8_t Anti_Windup;
 } PID_Struct_TypeDef;
 
 void PID_Init(PID_Struct_TypeDef *PID_Struct, float Kp, float Ki, float Kd, float Kf, float I_Output_Max, float Output_Max);
+void PID_Set_AntiWindup(PID_Struct_TypeDef *PID_Struct, uint8_t enabled);
 
 void PID_Position_Calculate(PID_Struct_TypeDef *PID_Struct, float Target, float Feedback);
 void PID_Incress_Calculate(PID_Struct_TypeDef *PID_Struct, float Target, float Feedback);

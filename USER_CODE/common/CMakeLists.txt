@@ -8,6 +8,7 @@ PRIVATE
     controller.c
     CRC8_CRC16.c
     Function.c
+    Inertia_scheduling.c
     kalman_filter.c
     PID.c
     polynomial_fitting.c
@@ -26,6 +27,7 @@ PUBLIC
         controller.h
         CRC8_CRC16.h
         Function.h
+        Inertia_scheduling.h
         kalman_filter.h
         PID.h
         control_units.h
@@ -50,4 +52,9 @@ target_link_libraries(hal PRIVATE common)
 
 target_include_directories(common PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
+)
+
+# 静态重力 RNEA 计算量大，Debug 构建下单独开启 -O2 避免占用过多 1 kHz 周期预算
+set_source_files_properties(rnea.c PROPERTIES
+    COMPILE_OPTIONS "$<$<OR:$<CONFIG:Debug>,$<CONFIG:>>:-O2>"
 )
